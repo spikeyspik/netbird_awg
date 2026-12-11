@@ -186,7 +186,7 @@ jobs:
         uses: actions/setup-java@v4
         with:
           java-version: "17"
-          distribution: "adopt"
+          distribution: "temurin"
           cache: "gradle"
 
       - name: Setup NDK
@@ -197,12 +197,18 @@ jobs:
         shell: bash
         run: echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/23.1.7779620" >> $GITHUB_ENV
 
-      - name: Install gomobile
-        shell: bash
-        run: go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20251113184115-a159579294ab
-
       - name: Prepare sources
         run: ./scripts/prepare_sources.sh
+
+      - name: Install gomobile and gobind
+        # Version derived from go.mod so gomobile and gobind match the pin
+        # enforced by build-android-lib.sh.
+        working-directory: ${{ github.workspace }}/workdir/repos/netbird
+        shell: bash
+        run: |
+          GOMOBILE_VERSION=$(go list -m -f '{{.Version}}' golang.org/x/mobile)
+          go install golang.org/x/mobile/cmd/gomobile@$GOMOBILE_VERSION
+          go install golang.org/x/mobile/cmd/gobind@$GOMOBILE_VERSION
 
       - name: Build Android Go library
         shell: bash

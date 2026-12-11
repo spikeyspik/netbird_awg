@@ -27,7 +27,7 @@ change on a live, working session does not trigger an unnecessary rekey.
  2 files changed, 41 insertions(+), 5 deletions(-)
 
 diff --git a/device/send.go b/device/send.go
-index 2b0a475..bd51f5f 100644
+index 938d8c2..b2a9b5e 100644
 --- a/device/send.go
 +++ b/device/send.go
 @@ -126,6 +126,12 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
@@ -73,10 +73,10 @@ index 2b0a475..bd51f5f 100644
  	peer.handshake.mutex.Lock()
  	peer.handshake.lastSentHandshake = time.Now()
 diff --git a/device/uapi.go b/device/uapi.go
-index 4fc162e..3a22b21 100644
+index 0c4944f..c75df69 100644
 --- a/device/uapi.go
 +++ b/device/uapi.go
-@@ -552,10 +552,11 @@ func (device *Device) handleDeviceLine(ipcDev *ipcSetDevice, key, value string)
+@@ -549,10 +549,11 @@ func (device *Device) handleDeviceLine(ipcDev *ipcSetDevice, key, value string)
  
  // An ipcSetPeer is the current state of an IPC set operation on a peer.
  type ipcSetPeer struct {
@@ -92,7 +92,7 @@ index 4fc162e..3a22b21 100644
  }
  
  func (peer *ipcSetPeer) handlePostConfig() {
-@@ -570,6 +571,9 @@ func (peer *ipcSetPeer) handlePostConfig() {
+@@ -567,6 +568,9 @@ func (peer *ipcSetPeer) handlePostConfig() {
  		if peer.pkaOn {
  			peer.SendKeepalive()
  		}
@@ -102,7 +102,7 @@ index 4fc162e..3a22b21 100644
  		peer.SendStagedPackets()
  	}
  }
-@@ -657,8 +661,12 @@ func (device *Device) handlePeerLine(
+@@ -654,8 +658,12 @@ func (device *Device) handlePeerLine(
  			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set endpoint %v: %w", value, err)
  		}
  		peer.endpoint.Lock()

@@ -1,5 +1,5 @@
 diff --git a/app/build.gradle.kts b/app/build.gradle.kts
-index a05d8a0..8f4b403 100644
+index 9638799..e896e4f 100644
 --- a/app/build.gradle.kts
 +++ b/app/build.gradle.kts
 @@ -50,7 +50,9 @@ android {
@@ -14,10 +14,10 @@ index a05d8a0..8f4b403 100644
                  getDefaultProguardFile("proguard-android-optimize.txt"),
                  "proguard-rules.pro"
 diff --git a/build-android-lib.sh b/build-android-lib.sh
-index 046151c..b1c72ea 100755
+index 2b17c46..37eadfc 100755
 --- a/build-android-lib.sh
 +++ b/build-android-lib.sh
-@@ -136,6 +136,31 @@ ensure_gomobile_tools
+@@ -178,11 +178,36 @@ ensure_gomobile_tools
  
  # -androidapi must match minSdkVersion in build.gradle.kts. Without it gomobile
  # defaults to API 16, which only NDK r23 and older still accept.
@@ -34,7 +34,7 @@ index 046151c..b1c72ea 100755
 +real_go="$real_go"
 +awg_go_dir="$awg_go_dir"
 +if [[ -f go.mod ]] && grep -q '^module gobind' go.mod; then
-+  "\$real_go" mod edit -require=github.com/cloudflare/circl@v1.3.3
++  "\$real_go" mod edit -require=github.com/cloudflare/circl@v1.6.3
 +  "\$real_go" mod edit -replace=github.com/cloudflare/circl=codeberg.org/cunicu/circl@v0.0.0-20230801113412-fec58fc7b5f6
 +  if [[ -d "\$awg_go_dir" ]]; then
 +    "\$real_go" mod edit -replace=github.com/amnezia-vpn/amneziawg-go/v3="\$awg_go_dir"
@@ -49,3 +49,9 @@ index 046151c..b1c72ea 100755
  CGO_ENABLED=0 gomobile bind \
    -androidapi 26 \
    -o "$app_path/gomobile/netbird.aar" \
+   -javapkg=io.netbird.gomobile \
+-  -ldflags="-linkmode=external -extldflags=-Wl,-z,max-page-size=16384 -checklinkname=0 -X github.com/netbirdio/wireguard-go/ipc.socketDirectory=/data/data/io.netbird.client/cache/wireguard -X github.com/netbirdio/netbird/version.version=$version" \
++  -ldflags="-linkmode=external -extldflags=-Wl,-z,max-page-size=16384 -checklinkname=0 -X github.com/amnezia-vpn/amneziawg-go/v3/ipc.socketDirectory=/data/data/io.netbird.client/cache/wireguard -X github.com/netbirdio/netbird/version.version=$version" \
+   "$(pwd)/client/android"
+ 
+ cd - > /dev/null

@@ -4,11 +4,11 @@ Date: Sat, 28 Dec 2024 21:01:53 +0100
 Subject: [PATCH] Add CreateOutboundPacket method for direct packet injection
 
 ---
- device/device.go | 27 +++++++++++++++++++++++++++
- 1 file changed, 27 insertions(+)
+ device/device.go | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
 
 diff --git a/device/device.go b/device/device.go
-index 781a899..679e4cf 100644
+index b7ad8cf..a757bcd 100644
 --- a/device/device.go
 +++ b/device/device.go
 @@ -6,6 +6,9 @@
@@ -21,7 +21,7 @@ index 781a899..679e4cf 100644
  	"runtime"
  	"sync"
  	"sync/atomic"
-@@ -588,3 +591,27 @@ func (device *Device) BindClose() error {
+@@ -588,3 +591,32 @@ func (device *Device) BindClose() error {
  	device.net.Unlock()
  	return err
  }
@@ -36,11 +36,16 @@ index 781a899..679e4cf 100644
 +		return errors.New("peer not running")
 +	}
 +
-+	elem := device.GetOutboundElement()
-+	elem.buffer = device.GetMessageBuffer()
++	elem := device.NewOutboundElement()
++	offset := MessageTransportOffsetContent + int(elem.padding)
++	if offset+len(payload) > len(elem.buffer) {
++		device.PutMessageBuffer(elem.buffer)
++		device.PutOutboundElement(elem)
++		return fmt.Errorf("payload size %d exceeds buffer capacity", len(payload))
++	}
 +
-+	copy(elem.buffer[MessageTransportOffsetContent:], payload)
-+	elem.packet = elem.buffer[MessageTransportOffsetContent : MessageTransportOffsetContent+len(payload)]
++	copy(elem.buffer[offset:], payload)
++	elem.packet = elem.buffer[offset : offset+len(payload)]
 +
 +	container := device.GetOutboundElementsContainer()
 +	container.elems = append(container.elems, elem)

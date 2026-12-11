@@ -1,3 +1,9 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netbird_awg <noreply@nb-awg.cc>
+Date: Fri, 11 Dec 2026 20:18:27 +0300
+Subject: [PATCH] treewide: amneziawg support
+
+
 diff --git a/client/iface/configurer/amnezia_config.go b/client/iface/configurer/amnezia_config.go
 new file mode 100644
 index 000000000..4344e4146
@@ -37,148 +43,83 @@ index 000000000..4344e4146
 +	GetDisableCookies() bool
 +}
 diff --git a/client/iface/configurer/usp.go b/client/iface/configurer/usp.go
-index 334d99369..c176f80de 100644
+index dc8c208dc..34561f77d 100644
 --- a/client/iface/configurer/usp.go
 +++ b/client/iface/configurer/usp.go
-@@ -45,15 +45,17 @@ type WGUSPConfigurer struct {
- 	allowedIPs       *allowedIPStore
+@@ -1,12 +1,14 @@
+ package configurer
  
- 	uapiListener net.Listener
+ import (
++	"encoding/hex"
+ 	"fmt"
+ 	"math"
+ 	"net"
+ 	"net/netip"
+ 	"os"
+ 	"runtime"
++	"strings"
+ 	"time"
+ 
+ 	log "github.com/sirupsen/logrus"
+@@ -26,22 +28,24 @@ type WGUSPConfigurer struct {
+ 	activityRecorder *bind.ActivityRecorder
+ 	statsCache       *statsCache
+ 
+-	uapiListener net.Listener
++	uapiListener  net.Listener
 +	amneziaConfig AmneziaConfig
  }
  
  // NewUSPConfigurer creates a userspace configurer and starts its UAPI listener.
--func NewUSPConfigurer(device *device.Device, deviceName string, activityRecorder *bind.ActivityRecorder) *WGUSPConfigurer {
-+func NewUSPConfigurer(device *device.Device, deviceName string, activityRecorder *bind.ActivityRecorder, amneziaConfig AmneziaConfig) *WGUSPConfigurer {
- 	wgCfg := &WGUSPConfigurer{
- 		device:           device,
- 		deviceName:       deviceName,
- 		activityRecorder: activityRecorder,
- 		allowedIPs:       newAllowedIPStore(),
-+		amneziaConfig:    amneziaConfig,
- 	}
- 	wgCfg.statsCache = newStatsCache(statsCacheTTL, wgCfg.fetchStats)
+-func NewUSPConfigurer(device *wgbackend.Device, deviceName string, activityRecorder *bind.ActivityRecorder) *WGUSPConfigurer {
+-	wgCfg := NewUSPConfigurerNoUAPI(device, deviceName, activityRecorder)
++func NewUSPConfigurer(device *wgbackend.Device, deviceName string, activityRecorder *bind.ActivityRecorder, amneziaConfig AmneziaConfig) *WGUSPConfigurer {
++	wgCfg := NewUSPConfigurerNoUAPI(device, deviceName, activityRecorder, amneziaConfig)
  	wgCfg.startUAPI()
-@@ -61,12 +63,13 @@ func NewUSPConfigurer(device *device.Device, deviceName string, activityRecorder
+ 	return wgCfg
  }
  
  // NewUSPConfigurerNoUAPI creates a userspace configurer without a UAPI listener.
--func NewUSPConfigurerNoUAPI(device *device.Device, deviceName string, activityRecorder *bind.ActivityRecorder) *WGUSPConfigurer {
-+func NewUSPConfigurerNoUAPI(device *device.Device, deviceName string, activityRecorder *bind.ActivityRecorder, amneziaConfig AmneziaConfig) *WGUSPConfigurer {
+-func NewUSPConfigurerNoUAPI(device *wgbackend.Device, deviceName string, activityRecorder *bind.ActivityRecorder) *WGUSPConfigurer {
++func NewUSPConfigurerNoUAPI(device *wgbackend.Device, deviceName string, activityRecorder *bind.ActivityRecorder, amneziaConfig AmneziaConfig) *WGUSPConfigurer {
  	wgCfg := &WGUSPConfigurer{
  		device:           device,
  		deviceName:       deviceName,
  		activityRecorder: activityRecorder,
- 		allowedIPs:       newAllowedIPStore(),
 +		amneziaConfig:    amneziaConfig,
  	}
  	wgCfg.statsCache = newStatsCache(statsCacheTTL, wgCfg.fetchStats)
  	return wgCfg
-@@ -88,7 +91,7 @@ func (c *WGUSPConfigurer) ConfigureInterface(privateKey string, port int) error
- 		ListenPort:   &port,
+@@ -61,6 +65,15 @@ func (c *WGUSPConfigurer) ConfigureInterface(privateKey string, port int) error
+ 	if err := c.device.SetPrivateKey(wgbackend.NoisePrivateKey(key)); err != nil {
+ 		return fmt.Errorf("set private key: %w", err)
  	}
- 
--	if err := c.device.IpcSet(toWgUserspaceString(config)); err != nil {
-+	if err := c.device.IpcSet(c.toWgUserspaceString(config)); err != nil {
- 		return err
- 	}
- 
-@@ -105,7 +108,7 @@ func (c *WGUSPConfigurer) SetPresharedKey(peerKey string, psk wgtypes.Key, updat
- 	}
- 
- 	cfg := buildPresharedKeyConfig(parsedPeerKey, psk, updateOnly)
--	if err := c.device.IpcSet(toWgUserspaceString(cfg)); err != nil {
-+	if err := c.device.IpcSet(c.toWgUserspaceString(cfg)); err != nil {
- 		return err
- 	}
- 
-@@ -151,7 +154,7 @@ func (c *WGUSPConfigurer) UpdatePeer(peerKey string, allowedIps []netip.Prefix,
- 		Peers: []wgtypes.PeerConfig{peer},
- 	}
- 
--	if ipcErr := c.device.IpcSet(toWgUserspaceString(config)); ipcErr != nil {
-+	if ipcErr := c.device.IpcSet(c.toWgUserspaceString(config)); ipcErr != nil {
- 		return ipcErr
- 	}
- 
-@@ -185,7 +188,7 @@ func (c *WGUSPConfigurer) RemoveEndpointAddress(peerKey string) error {
- 	config := wgtypes.Config{
- 		Peers: []wgtypes.PeerConfig{peer},
- 	}
--	if ipcErr := c.device.IpcSet(toWgUserspaceString(config)); ipcErr != nil {
-+	if ipcErr := c.device.IpcSet(c.toWgUserspaceString(config)); ipcErr != nil {
- 		return fmt.Errorf("remove peer: %w", ipcErr)
- 	}
- 
-@@ -199,7 +202,7 @@ func (c *WGUSPConfigurer) RemoveEndpointAddress(peerKey string) error {
- 		Peers: []wgtypes.PeerConfig{peer},
- 	}
- 
--	if err := c.device.IpcSet(toWgUserspaceString(config)); err != nil {
-+	if err := c.device.IpcSet(c.toWgUserspaceString(config)); err != nil {
- 		c.allowedIPs.forget(peerKeyParsed)
- 		return fmt.Errorf("re-add peer without endpoint: %w", err)
- 	}
-@@ -223,7 +226,7 @@ func (c *WGUSPConfigurer) RemovePeer(peerKey string) error {
- 	config := wgtypes.Config{
- 		Peers: []wgtypes.PeerConfig{peer},
- 	}
--	if ipcErr := c.device.IpcSet(toWgUserspaceString(config)); ipcErr != nil {
-+	if ipcErr := c.device.IpcSet(c.toWgUserspaceString(config)); ipcErr != nil {
- 		return ipcErr
- 	}
- 
-@@ -249,7 +252,7 @@ func (c *WGUSPConfigurer) AddAllowedIP(peerKey string, allowedIP netip.Prefix) e
- 		Peers: []wgtypes.PeerConfig{peer},
- 	}
- 
--	if err := c.device.IpcSet(toWgUserspaceString(config)); err != nil {
-+	if err := c.device.IpcSet(c.toWgUserspaceString(config)); err != nil {
- 		return err
- 	}
- 
-@@ -286,7 +289,7 @@ func (c *WGUSPConfigurer) RemoveAllowedIP(peerKey string, allowedIP netip.Prefix
- 	config := wgtypes.Config{
- 		Peers: []wgtypes.PeerConfig{peer},
- 	}
--	if err := c.device.IpcSet(toWgUserspaceString(config)); err != nil {
-+	if err := c.device.IpcSet(c.toWgUserspaceString(config)); err != nil {
- 		return fmt.Errorf("remove allowed IP %s: %w", allowedIP, err)
- 	}
- 
-@@ -454,11 +457,17 @@ func parseTransfers(ipc string) (map[string]WGStats, error) {
- 	return stats, nil
- }
- 
--func toWgUserspaceString(wgCfg wgtypes.Config) string {
-+func (c *WGUSPConfigurer) toWgUserspaceString(wgCfg wgtypes.Config) string {
- 	var sb strings.Builder
- 	if wgCfg.PrivateKey != nil {
- 		hexKey := hex.EncodeToString(wgCfg.PrivateKey[:])
- 		sb.WriteString(fmt.Sprintf("private_key=%s\n", hexKey))
-+
-+		// Write AmneziaWG settings only if config is not empty
-+		// If nil or empty, acts as standard WireGuard
-+		if !c.amneziaConfig.IsEmpty() {
-+			writeAmneziaWgSettings(&sb, c.amneziaConfig)
++	if c.amneziaConfig != nil && !c.amneziaConfig.IsEmpty() {
++		var sb strings.Builder
++		writeAmneziaWgSettings(&sb, c.amneziaConfig)
++		if uapi := sb.String(); uapi != "" {
++			if err := c.device.IpcSet(uapi); err != nil {
++				return fmt.Errorf("set amneziawg config: %w", err)
++			}
 +		}
++	}
+ 	if err := c.device.SetListenPort(uint16(port)); err != nil {
+ 		return fmt.Errorf("set listen port %d: %w", port, err)
  	}
- 
- 	if wgCfg.ListenPort != nil {
-@@ -509,6 +518,115 @@ func toWgUserspaceString(wgCfg wgtypes.Config) string {
- 	return sb.String()
+@@ -328,3 +341,111 @@ func getFwmark() int {
+ 	}
+ 	return 0
  }
- 
-+func writeAmneziaWgSettings(sb *strings.Builder, conf AmneziaConfig) {
 +
++func writeAmneziaWgSettings(sb *strings.Builder, conf AmneziaConfig) {
 +	if val := conf.GetJc(); val > 0 {
 +		sb.WriteString(fmt.Sprintf("jc=%d\n", val))
-+	}
-+	if val := conf.GetJmin(); val > 0 {
-+		sb.WriteString(fmt.Sprintf("jmin=%d\n", val))
-+	}
-+	if val := conf.GetJmax(); val > 0 {
-+		sb.WriteString(fmt.Sprintf("jmax=%d\n", val))
++		if jmin := conf.GetJmin(); jmin > 0 {
++			sb.WriteString(fmt.Sprintf("jmin=%d\n", jmin))
++		}
++		if jmax := conf.GetJmax(); jmax > 0 {
++			sb.WriteString(fmt.Sprintf("jmax=%d\n", jmax))
++		}
 +	}
 +	if val := conf.GetS1(); val > 0 {
 +		sb.WriteString(fmt.Sprintf("s1=%d\n", val))
@@ -267,7 +208,7 @@ index 334d99369..c176f80de 100644
 +		}
 +		sb.WriteString(fmt.Sprintf("content_padding_addition=%d-%d\n", min, max))
 +	}
-+	if val := conf.GetHeaderProtectionKey(); len(val) != 0 {
++	if val := conf.GetHeaderProtectionKey(); val != [32]byte{} {
 +		sb.WriteString(fmt.Sprintf("header_protection_key=%s\n", hex.EncodeToString(val[:])))
 +	}
 +	if val := conf.GetRandomTrailers(); val {
@@ -277,15 +218,37 @@ index 334d99369..c176f80de 100644
 +		sb.WriteString("disable_cookies=1\n")
 +	}
 +}
-+
- func toLastHandshake(stringVar string) (time.Time, error) {
- 	sec, err := strconv.ParseInt(stringVar, 10, 64)
- 	if err != nil {
+diff --git a/client/iface/configurer/usp_allowedips_test.go b/client/iface/configurer/usp_allowedips_test.go
+index 872678c56..6c133a434 100644
+--- a/client/iface/configurer/usp_allowedips_test.go
++++ b/client/iface/configurer/usp_allowedips_test.go
+@@ -22,7 +22,7 @@ func newTestUSPConfigurer(t *testing.T) *WGUSPConfigurer {
+ 	dev := wgbackend.NewDevice(newIdleTUN(), wgbackend.NewDefaultBind(), wgbackend.NewLogger(wgbackend.LogLevelSilent, ""))
+ 	t.Cleanup(dev.Close)
+ 
+-	c := NewUSPConfigurerNoUAPI(dev, "wgtest0", bind.NewActivityRecorder())
++	c := NewUSPConfigurerNoUAPI(dev, "wgtest0", bind.NewActivityRecorder(), nil)
+ 
+ 	key, err := wgtypes.GeneratePrivateKey()
+ 	require.NoError(t, err, "generate device private key")
+diff --git a/client/iface/configurer/usp_test.go b/client/iface/configurer/usp_test.go
+index 4aa111fdc..4012ad232 100644
+--- a/client/iface/configurer/usp_test.go
++++ b/client/iface/configurer/usp_test.go
+@@ -154,7 +154,7 @@ func TestRemoveEndpointAddressKeepsThePeerAndStopsTheKeepalive(t *testing.T) {
+ 	require.Len(t, stats.Peers, 1, "the peer stays configured")
+ 	assert.Nil(t, stats.Peers[0].Endpoint.IP, "the endpoint must be gone")
+ 	assert.Equal(t, []string{"100.64.0.1/32"}, ipNetStrings(stats.Peers[0].AllowedIPs), "allowed IPs survive")
+-	assert.Contains(t, uapiPeerBlock(t, c, peerKey), "persistent_keepalive_interval=0",
++	assert.NotContains(t, uapiPeerBlock(t, c, peerKey), "persistent_keepalive_interval=",
+ 		"an endpoint-less peer must not keep sending keepalives")
+ 
+ 	require.NoError(t, c.UpdatePeer(peerKey, prefixes, 25*time.Second, endpoint, nil), "restore the endpoint")
 diff --git a/client/iface/device/device_android.go b/client/iface/device/device_android.go
-index 0ed1299ae..4b4514bbe 100644
+index 0c6b1c03c..05a14a930 100644
 --- a/client/iface/device/device_android.go
 +++ b/client/iface/device/device_android.go
-@@ -34,10 +34,11 @@ type WGTunDevice struct {
+@@ -32,10 +32,11 @@ type WGTunDevice struct {
  	filteredDevice *FilteredDevice
  	udpMux         *udpmux.UniversalUDPMuxDefault
  	configurer     WGConfigurer
@@ -298,7 +261,7 @@ index 0ed1299ae..4b4514bbe 100644
  	return &WGTunDevice{
  		address:      address,
  		port:         port,
-@@ -47,6 +48,7 @@ func NewTunDevice(address wgaddr.Address, port int, key string, mtu uint16, iceB
+@@ -45,6 +46,7 @@ func NewTunDevice(address wgaddr.Address, port int, key string, mtu uint16, iceB
  		tunAdapter:   tunAdapter,
  		disableDNS:   disableDNS,
  		renewableTun: NewRenewableTUN(),
@@ -306,7 +269,7 @@ index 0ed1299ae..4b4514bbe 100644
  	}
  }
  
-@@ -92,7 +94,7 @@ func (t *WGTunDevice) Create(routes []string, dns string, searchDomains []string
+@@ -90,7 +92,7 @@ func (t *WGTunDevice) Create(routes []string, dns string, searchDomains []string
  	// this helps with support for the older NetBird clients that had a hardcoded direct mode
  	// t.device.DisableSomeRoamingForBrokenMobileSemantics()
  
@@ -316,10 +279,10 @@ index 0ed1299ae..4b4514bbe 100644
  	if err != nil {
  		t.device.Close()
 diff --git a/client/iface/device/device_darwin.go b/client/iface/device/device_darwin.go
-index ac8f8a51b..00ee5df7d 100644
+index cf03c12fe..9e2dbfd62 100644
 --- a/client/iface/device/device_darwin.go
 +++ b/client/iface/device/device_darwin.go
-@@ -29,9 +29,10 @@ type TunDevice struct {
+@@ -27,9 +27,10 @@ type TunDevice struct {
  	filteredDevice *FilteredDevice
  	udpMux         *udpmux.UniversalUDPMuxDefault
  	configurer     WGConfigurer
@@ -331,7 +294,7 @@ index ac8f8a51b..00ee5df7d 100644
  	return &TunDevice{
  		name:    name,
  		address: address,
-@@ -39,6 +40,7 @@ func NewTunDevice(name string, address wgaddr.Address, port int, key string, mtu
+@@ -37,6 +38,7 @@ func NewTunDevice(name string, address wgaddr.Address, port int, key string, mtu
  		key:     key,
  		mtu:     mtu,
  		iceBind: iceBind,
@@ -339,7 +302,7 @@ index ac8f8a51b..00ee5df7d 100644
  	}
  }
  
-@@ -62,7 +64,7 @@ func (t *TunDevice) Create() (WGConfigurer, error) {
+@@ -60,7 +62,7 @@ func (t *TunDevice) Create() (WGConfigurer, error) {
  		return nil, fmt.Errorf("error assigning ip: %s", err)
  	}
  
@@ -349,10 +312,10 @@ index ac8f8a51b..00ee5df7d 100644
  	if err != nil {
  		t.device.Close()
 diff --git a/client/iface/device/device_ios.go b/client/iface/device/device_ios.go
-index 8368c8dce..7f0746c36 100644
+index df51c0e15..6a95bb862 100644
 --- a/client/iface/device/device_ios.go
 +++ b/client/iface/device/device_ios.go
-@@ -29,9 +29,10 @@ type TunDevice struct {
+@@ -27,9 +27,10 @@ type TunDevice struct {
  	filteredDevice *FilteredDevice
  	udpMux         *udpmux.UniversalUDPMuxDefault
  	configurer     WGConfigurer
@@ -364,7 +327,7 @@ index 8368c8dce..7f0746c36 100644
  	return &TunDevice{
  		name:    name,
  		address: address,
-@@ -40,6 +41,7 @@ func NewTunDevice(name string, address wgaddr.Address, port int, key string, mtu
+@@ -38,6 +39,7 @@ func NewTunDevice(name string, address wgaddr.Address, port int, key string, mtu
  		mtu:     mtu,
  		iceBind: iceBind,
  		tunFd:   tunFd,
@@ -372,7 +335,7 @@ index 8368c8dce..7f0746c36 100644
  	}
  }
  
-@@ -93,7 +95,7 @@ func (t *TunDevice) Create() (WGConfigurer, error) {
+@@ -91,7 +93,7 @@ func (t *TunDevice) Create() (WGConfigurer, error) {
  	// this helps with support for the older NetBird clients that had a hardcoded direct mode
  	// t.device.DisableSomeRoamingForBrokenMobileSemantics()
  
@@ -382,16 +345,16 @@ index 8368c8dce..7f0746c36 100644
  	if err != nil {
  		t.device.Close()
 diff --git a/client/iface/device/device_netstack.go b/client/iface/device/device_netstack.go
-index b3bce3925..7a4f2a9eb 100644
+index 69e0d6bba..e77f6f405 100644
 --- a/client/iface/device/device_netstack.go
 +++ b/client/iface/device/device_netstack.go
-@@ -39,11 +39,12 @@ type TunNetstackDevice struct {
+@@ -37,11 +37,12 @@ type TunNetstackDevice struct {
  	nsTun          *nbnetstack.NetStackTun
  	udpMux         *udpmux.UniversalUDPMuxDefault
  	configurer     WGConfigurer
 +	amneziaConfig  configurer.AmneziaConfig
  
- 	net *netstack.Net
+ 	net *wgbackend.NetstackNet
  }
  
 -func NewNetstackDevice(name string, address wgaddr.Address, wgPort int, key string, mtu uint16, bind Bind, listenAddress string) *TunNetstackDevice {
@@ -399,7 +362,7 @@ index b3bce3925..7a4f2a9eb 100644
  	return &TunNetstackDevice{
  		name:          name,
  		address:       address,
-@@ -52,6 +53,7 @@ func NewNetstackDevice(name string, address wgaddr.Address, wgPort int, key stri
+@@ -50,6 +51,7 @@ func NewNetstackDevice(name string, address wgaddr.Address, wgPort int, key stri
  		mtu:           mtu,
  		listenAddress: listenAddress,
  		bind:          bind,
@@ -407,8 +370,8 @@ index b3bce3925..7a4f2a9eb 100644
  	}
  }
  
-@@ -84,7 +86,7 @@ func (t *TunNetstackDevice) create() (WGConfigurer, error) {
- 		device.NewLogger(wgLogLevel(), "[netbird] "),
+@@ -82,7 +84,7 @@ func (t *TunNetstackDevice) create() (WGConfigurer, error) {
+ 		wgbackend.NewLogger(wgLogLevel(), "[netbird] "),
  	)
  
 -	t.configurer = configurer.NewUSPConfigurerNoUAPI(t.device, t.name, t.bind.ActivityRecorder())
@@ -438,10 +401,10 @@ index 52059602f..b4c84e675 100644
  	cfgr, err := nsTun.Create()
  	if err != nil {
 diff --git a/client/iface/device/device_usp_unix.go b/client/iface/device/device_usp_unix.go
-index 04c265c49..8d87e5043 100644
+index 2b5f0a2b7..804845da3 100644
 --- a/client/iface/device/device_usp_unix.go
 +++ b/client/iface/device/device_usp_unix.go
-@@ -28,9 +28,10 @@ type TunDevice struct {
+@@ -26,9 +26,10 @@ type TunDevice struct {
  	filteredDevice *FilteredDevice
  	udpMux         *udpmux.UniversalUDPMuxDefault
  	configurer     WGConfigurer
@@ -453,7 +416,7 @@ index 04c265c49..8d87e5043 100644
  	log.Infof("using userspace bind mode")
  
  	return &TunDevice{
-@@ -40,6 +41,7 @@ func NewTunDevice(name string, address wgaddr.Address, port int, key string, mtu
+@@ -38,6 +39,7 @@ func NewTunDevice(name string, address wgaddr.Address, port int, key string, mtu
  		key:     key,
  		mtu:     mtu,
  		iceBind: iceBind,
@@ -461,7 +424,7 @@ index 04c265c49..8d87e5043 100644
  	}
  }
  
-@@ -65,7 +67,7 @@ func (t *TunDevice) Create() (WGConfigurer, error) {
+@@ -63,7 +65,7 @@ func (t *TunDevice) Create() (WGConfigurer, error) {
  		return nil, fmt.Errorf("error assigning ip: %s", err)
  	}
  
@@ -471,10 +434,10 @@ index 04c265c49..8d87e5043 100644
  	if err != nil {
  		t.device.Close()
 diff --git a/client/iface/device/device_windows.go b/client/iface/device/device_windows.go
-index f52392fa2..f1ab1a8d2 100644
+index 4e9dd1eac..31794e702 100644
 --- a/client/iface/device/device_windows.go
 +++ b/client/iface/device/device_windows.go
-@@ -32,9 +32,10 @@ type TunDevice struct {
+@@ -30,9 +30,10 @@ type TunDevice struct {
  	filteredDevice  *FilteredDevice
  	udpMux          *udpmux.UniversalUDPMuxDefault
  	configurer      WGConfigurer
@@ -486,7 +449,7 @@ index f52392fa2..f1ab1a8d2 100644
  	return &TunDevice{
  		name:    name,
  		address: address,
-@@ -42,6 +43,7 @@ func NewTunDevice(name string, address wgaddr.Address, port int, key string, mtu
+@@ -40,6 +41,7 @@ func NewTunDevice(name string, address wgaddr.Address, port int, key string, mtu
  		key:     key,
  		mtu:     mtu,
  		iceBind: iceBind,
@@ -494,7 +457,7 @@ index f52392fa2..f1ab1a8d2 100644
  	}
  }
  
-@@ -109,7 +111,7 @@ func (t *TunDevice) Create() (WGConfigurer, error) {
+@@ -107,7 +109,7 @@ func (t *TunDevice) Create() (WGConfigurer, error) {
  		return nil, fmt.Errorf("error assigning ip: %s", err)
  	}
  
@@ -517,21 +480,25 @@ index b28ddd36c..8a61e1ef1 100644
  	if os.Getenv(envDisableWireGuardKernel) == "true" {
  		log.Debugf("WireGuard kernel module disabled because the %s env is set to true", envDisableWireGuardKernel)
 diff --git a/client/iface/iface.go b/client/iface/iface.go
-index 247f421a2..f9d891315 100644
+index 1e1d8dcb7..1db09ef7c 100644
 --- a/client/iface/iface.go
 +++ b/client/iface/iface.go
-@@ -8,6 +8,7 @@ import (
- 	"time"
- 
- 	"github.com/hashicorp/go-multierror"
+@@ -20,6 +20,7 @@ import (
+ 	"github.com/netbirdio/netbird/client/iface/wgaddr"
+ 	"github.com/netbirdio/netbird/client/iface/wgbackend"
+ 	"github.com/netbirdio/netbird/client/iface/wgproxy"
 +	"github.com/netbirdio/netbird/client/internal/amneziawg"
- 	"github.com/pion/transport/v3"
- 	log "github.com/sirupsen/logrus"
- 	"golang.zx2c4.com/wireguard/tun/netstack"
-@@ -64,6 +65,7 @@ type WGIFaceOpts struct {
+ 	"github.com/netbirdio/netbird/monotime"
+ )
+ 
+@@ -59,8 +60,9 @@ type WGIFaceOpts struct {
+ 	WGPrivKey    string
+ 	MTU          uint16
  	MobileArgs   *device.MobileIFaceArguments
- 	TransportNet transport.Net
- 	DisableDNS   bool
+-	TransportNet transport.Net
+-	DisableDNS   bool
++	TransportNet  transport.Net
++	DisableDNS    bool
 +	AmneziaConfig amneziawg.AmneziaConfig
  }
  
@@ -575,7 +542,7 @@ index ce8b4da23..eda967d96 100644
  	}
  	return wgIFace, nil
 diff --git a/client/iface/iface_new_ios.go b/client/iface/iface_new_ios.go
-index cedd55ce2..48278c693 100644
+index ca4dd42ba..31f8acfa5 100644
 --- a/client/iface/iface_new_ios.go
 +++ b/client/iface/iface_new_ios.go
 @@ -13,7 +13,7 @@ func NewWGIFace(opts WGIFaceOpts) (*WGIface, error) {
@@ -585,8 +552,8 @@ index cedd55ce2..48278c693 100644
 -		tun:            device.NewTunDevice(opts.IFaceName, opts.Address, opts.WGPort, opts.WGPrivKey, opts.MTU, iceBind, opts.MobileArgs.TunFd),
 +		tun:            device.NewTunDevice(opts.IFaceName, opts.Address, opts.WGPort, opts.WGPrivKey, opts.MTU, iceBind, opts.MobileArgs.TunFd, opts.AmneziaConfig),
  		userspaceBind:  true,
+ 		tunOwnedByOS:   true,
  		wgProxyFactory: wgproxy.NewUSPFactory(iceBind, opts.MTU),
- 	}
 diff --git a/client/iface/iface_new_js.go b/client/iface/iface_new_js.go
 index 9f7a3ba62..17fe11aca 100644
 --- a/client/iface/iface_new_js.go
@@ -842,10 +809,10 @@ index 000000000..d66659356
 +	return cfg, true
 +}
 diff --git a/client/internal/connect.go b/client/internal/connect.go
-index 88d829d2f..520371c7a 100644
+index 44c696fe2..7c2701b5a 100644
 --- a/client/internal/connect.go
 +++ b/client/internal/connect.go
-@@ -15,6 +15,7 @@ import (
+@@ -16,6 +16,7 @@ import (
  	"time"
  
  	"github.com/cenkalti/backoff/v4"
@@ -853,7 +820,7 @@ index 88d829d2f..520371c7a 100644
  	log "github.com/sirupsen/logrus"
  
  	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
-@@ -677,6 +678,13 @@ func createEngineConfig(key wgtypes.Key, config *profilemanager.Config, peerConf
+@@ -759,6 +760,13 @@ func createEngineConfig(key wgtypes.Key, config *profilemanager.Config, peerConf
  		ProfileConfig: config,
  	}
  
@@ -868,18 +835,18 @@ index 88d829d2f..520371c7a 100644
  		preSharedKey, err := wgtypes.ParseKey(config.PreSharedKey)
  		if err != nil {
 diff --git a/client/internal/engine.go b/client/internal/engine.go
-index 1613bbbc9..afacd202c 100644
+index 7d08f38a7..b457506d8 100644
 --- a/client/internal/engine.go
 +++ b/client/internal/engine.go
-@@ -18,6 +18,7 @@ import (
- 	"time"
- 
- 	"github.com/hashicorp/go-multierror"
+@@ -37,6 +37,7 @@ import (
+ 	"github.com/netbirdio/netbird/client/iface/wgaddr"
+ 	"github.com/netbirdio/netbird/client/iface/wgbackend"
+ 	"github.com/netbirdio/netbird/client/internal/acl"
 +	"github.com/netbirdio/netbird/client/internal/amneziawg"
- 	"github.com/pion/ice/v4"
- 	"github.com/pion/stun/v3"
- 	log "github.com/sirupsen/logrus"
-@@ -179,6 +180,8 @@ type EngineConfig struct {
+ 	"github.com/netbirdio/netbird/client/internal/approval"
+ 	"github.com/netbirdio/netbird/client/internal/certproof"
+ 	"github.com/netbirdio/netbird/client/internal/debug"
+@@ -198,6 +199,8 @@ type EngineConfig struct {
  	// StateDir is the directory holding the state file. The sync response
  	// (network map) is serialized here on platforms that persist it to disk.
  	StateDir string
@@ -888,7 +855,7 @@ index 1613bbbc9..afacd202c 100644
  }
  
  // EngineServices holds the external service dependencies required by the Engine.
-@@ -1349,6 +1352,17 @@ func (e *Engine) updateConfig(conf *mgmProto.PeerConfig) error {
+@@ -1569,6 +1572,17 @@ func (e *Engine) updateConfig(conf *mgmProto.PeerConfig) error {
  		return ErrResetConnection
  	}
  
@@ -906,8 +873,8 @@ index 1613bbbc9..afacd202c 100644
  	if conf.GetSshConfig() != nil {
  		if err := e.updateSSH(conf.GetSshConfig()); err != nil {
  			log.Warnf("failed handling SSH server setup: %v", err)
-@@ -2205,13 +2219,14 @@ func (e *Engine) newWgIface() (*iface.WGIface, error) {
- 	}
+@@ -2448,13 +2462,14 @@ func (e *Engine) newWgIface() (*iface.WGIface, error) {
+ 	transportNet := e.newStdNet()
  
  	opts := iface.WGIFaceOpts{
 -		IFaceName:    e.config.WgIfaceName,
@@ -928,46 +895,11 @@ index 1613bbbc9..afacd202c 100644
  	}
  
  	switch runtime.GOOS {
-diff --git a/infrastructure_files/docker-compose.yml.tmpl b/infrastructure_files/docker-compose.yml.tmpl
---- a/infrastructure_files/docker-compose.yml.tmpl
-+++ b/infrastructure_files/docker-compose.yml.tmpl
-@@ -95,6 +95,32 @@ services:
-     environment:
-       - NETBIRD_STORE_ENGINE_POSTGRES_DSN=$NETBIRD_STORE_ENGINE_POSTGRES_DSN
-       - NETBIRD_STORE_ENGINE_MYSQL_DSN=$NETBIRD_STORE_ENGINE_MYSQL_DSN
-+      # AmneziaWG obfuscation settings (optional, if not set standard WireGuard is used)
-+      - NETBIRD_AMNEZIA_JC=$NETBIRD_AMNEZIA_JC
-+      - NETBIRD_AMNEZIA_JMIN=$NETBIRD_AMNEZIA_JMIN
-+      - NETBIRD_AMNEZIA_JMAX=$NETBIRD_AMNEZIA_JMAX
-+      - NETBIRD_AMNEZIA_S1=$NETBIRD_AMNEZIA_S1
-+      - NETBIRD_AMNEZIA_S2=$NETBIRD_AMNEZIA_S2
-+      - NETBIRD_AMNEZIA_S3=$NETBIRD_AMNEZIA_S3
-+      - NETBIRD_AMNEZIA_S4=$NETBIRD_AMNEZIA_S4
-+      - NETBIRD_AMNEZIA_H1=$NETBIRD_AMNEZIA_H1
-+      - NETBIRD_AMNEZIA_H2=$NETBIRD_AMNEZIA_H2
-+      - NETBIRD_AMNEZIA_H3=$NETBIRD_AMNEZIA_H3
-+      - NETBIRD_AMNEZIA_H4=$NETBIRD_AMNEZIA_H4
-+      - NETBIRD_AMNEZIA_I1=$NETBIRD_AMNEZIA_I1
-+      - NETBIRD_AMNEZIA_I2=$NETBIRD_AMNEZIA_I2
-+      - NETBIRD_AMNEZIA_I3=$NETBIRD_AMNEZIA_I3
-+      - NETBIRD_AMNEZIA_I4=$NETBIRD_AMNEZIA_I4
-+      - NETBIRD_AMNEZIA_I5=$NETBIRD_AMNEZIA_I5
-+      - NETBIRD_AMNEZIA_REKEY_AFTER_TIME=$NETBIRD_AMNEZIA_REKEY_AFTER_TIME
-+      - NETBIRD_AMNEZIA_REKEY_TIMEOUT=$NETBIRD_AMNEZIA_REKEY_TIMEOUT
-+      - NETBIRD_AMNEZIA_REJECT_AFTER_TIME=$NETBIRD_AMNEZIA_REJECT_AFTER_TIME
-+      - NETBIRD_AMNEZIA_KEEPALIVE_TIMEOUT=$NETBIRD_AMNEZIA_KEEPALIVE_TIMEOUT
-+      - NETBIRD_AMNEZIA_MAX_HANDSHAKE_ATTEMPTS=$NETBIRD_AMNEZIA_MAX_HANDSHAKE_ATTEMPTS
-+      - NETBIRD_AMNEZIA_CONTENT_PADDING_ADDITION=$NETBIRD_AMNEZIA_CONTENT_PADDING_ADDITION
-+      - NETBIRD_AMNEZIA_HEADER_PROTECTION_KEY=$NETBIRD_AMNEZIA_HEADER_PROTECTION_KEY
-+      - NETBIRD_AMNEZIA_RANDOM_TRAILERS=$NETBIRD_AMNEZIA_RANDOM_TRAILERS
-+      - NETBIRD_AMNEZIA_DISABLE_COOKIES=$NETBIRD_AMNEZIA_DISABLE_COOKIES
-       
-   # Coturn
-   coturn:
 diff --git a/infrastructure_files/base.setup.env b/infrastructure_files/base.setup.env
+index e59939191..ed0d9ad64 100644
 --- a/infrastructure_files/base.setup.env
 +++ b/infrastructure_files/base.setup.env
-@@ -16,5 +16,31 @@ NETBIRD_MGMT_SINGLE_ACCOUNT_MODE_DOMAIN=$NETBIRD_DOMAIN
+@@ -16,6 +16,32 @@ NETBIRD_MGMT_SINGLE_ACCOUNT_MODE_DOMAIN=$NETBIRD_DOMAIN
  NETBIRD_MGMT_DNS_DOMAIN=${NETBIRD_MGMT_DNS_DOMAIN:-netbird.selfhosted}
  NETBIRD_MGMT_IDP_SIGNKEY_REFRESH=${NETBIRD_MGMT_IDP_SIGNKEY_REFRESH:-false}
  NETBIRD_MGMT_DISABLE_DEFAULT_POLICY=${NETBIRD_MGMT_DISABLE_DEFAULT_POLICY:-false}
@@ -999,8 +931,8 @@ diff --git a/infrastructure_files/base.setup.env b/infrastructure_files/base.set
 +NETBIRD_AMNEZIA_DISABLE_COOKIES=${NETBIRD_AMNEZIA_DISABLE_COOKIES:-}
  
  # Signal
-@@ -139,4 +165,29 @@ export NETBIRD_RELAY_PORT
- export NETBIRD_RELAY_ENDPOINT
+ NETBIRD_SIGNAL_PROTOCOL="http"
+@@ -141,3 +167,28 @@ export NETBIRD_RELAY_ENDPOINT
  export NETBIRD_RELAY_AUTH_SECRET
  export NETBIRD_RELAY_TAG
  export NETBIRD_MGMT_DISABLE_DEFAULT_POLICY
@@ -1029,13 +961,51 @@ diff --git a/infrastructure_files/base.setup.env b/infrastructure_files/base.set
 +export NETBIRD_AMNEZIA_HEADER_PROTECTION_KEY
 +export NETBIRD_AMNEZIA_RANDOM_TRAILERS
 +export NETBIRD_AMNEZIA_DISABLE_COOKIES
-diff --git a/infrastructure_files/docker-compose.yml.tmpl.traefik b/infrastructure_files/docker-compose.yml.tmpl.traefik
---- a/infrastructure_files/docker-compose.yml.tmpl.traefik
-+++ b/infrastructure_files/docker-compose.yml.tmpl.traefik
-@@ -101,6 +101,32 @@ services:
+diff --git a/infrastructure_files/docker-compose.yml.tmpl b/infrastructure_files/docker-compose.yml.tmpl
+index 0ffb20a72..f14f442cd 100644
+--- a/infrastructure_files/docker-compose.yml.tmpl
++++ b/infrastructure_files/docker-compose.yml.tmpl
+@@ -94,6 +94,32 @@ services:
+       ]
      environment:
        - NETBIRD_STORE_ENGINE_POSTGRES_DSN=$NETBIRD_STORE_ENGINE_POSTGRES_DSN
-       - NETBIRD_STORE_ENGINE_MYSQL_DSN=$NETBIRD_STORE_ENGINE_MYSQL_DSN
++      # AmneziaWG obfuscation settings (optional, if not set standard WireGuard is used)
++      - NETBIRD_AMNEZIA_JC=$NETBIRD_AMNEZIA_JC
++      - NETBIRD_AMNEZIA_JMIN=$NETBIRD_AMNEZIA_JMIN
++      - NETBIRD_AMNEZIA_JMAX=$NETBIRD_AMNEZIA_JMAX
++      - NETBIRD_AMNEZIA_S1=$NETBIRD_AMNEZIA_S1
++      - NETBIRD_AMNEZIA_S2=$NETBIRD_AMNEZIA_S2
++      - NETBIRD_AMNEZIA_S3=$NETBIRD_AMNEZIA_S3
++      - NETBIRD_AMNEZIA_S4=$NETBIRD_AMNEZIA_S4
++      - NETBIRD_AMNEZIA_H1=$NETBIRD_AMNEZIA_H1
++      - NETBIRD_AMNEZIA_H2=$NETBIRD_AMNEZIA_H2
++      - NETBIRD_AMNEZIA_H3=$NETBIRD_AMNEZIA_H3
++      - NETBIRD_AMNEZIA_H4=$NETBIRD_AMNEZIA_H4
++      - NETBIRD_AMNEZIA_I1=$NETBIRD_AMNEZIA_I1
++      - NETBIRD_AMNEZIA_I2=$NETBIRD_AMNEZIA_I2
++      - NETBIRD_AMNEZIA_I3=$NETBIRD_AMNEZIA_I3
++      - NETBIRD_AMNEZIA_I4=$NETBIRD_AMNEZIA_I4
++      - NETBIRD_AMNEZIA_I5=$NETBIRD_AMNEZIA_I5
++      - NETBIRD_AMNEZIA_REKEY_AFTER_TIME=$NETBIRD_AMNEZIA_REKEY_AFTER_TIME
++      - NETBIRD_AMNEZIA_REKEY_TIMEOUT=$NETBIRD_AMNEZIA_REKEY_TIMEOUT
++      - NETBIRD_AMNEZIA_REJECT_AFTER_TIME=$NETBIRD_AMNEZIA_REJECT_AFTER_TIME
++      - NETBIRD_AMNEZIA_KEEPALIVE_TIMEOUT=$NETBIRD_AMNEZIA_KEEPALIVE_TIMEOUT
++      - NETBIRD_AMNEZIA_MAX_HANDSHAKE_ATTEMPTS=$NETBIRD_AMNEZIA_MAX_HANDSHAKE_ATTEMPTS
++      - NETBIRD_AMNEZIA_CONTENT_PADDING_ADDITION=$NETBIRD_AMNEZIA_CONTENT_PADDING_ADDITION
++      - NETBIRD_AMNEZIA_HEADER_PROTECTION_KEY=$NETBIRD_AMNEZIA_HEADER_PROTECTION_KEY
++      - NETBIRD_AMNEZIA_RANDOM_TRAILERS=$NETBIRD_AMNEZIA_RANDOM_TRAILERS
++      - NETBIRD_AMNEZIA_DISABLE_COOKIES=$NETBIRD_AMNEZIA_DISABLE_COOKIES
+       
+   # Coturn
+   coturn:
+diff --git a/infrastructure_files/docker-compose.yml.tmpl.traefik b/infrastructure_files/docker-compose.yml.tmpl.traefik
+index 7fcf1cdde..a82870973 100644
+--- a/infrastructure_files/docker-compose.yml.tmpl.traefik
++++ b/infrastructure_files/docker-compose.yml.tmpl.traefik
+@@ -100,6 +100,32 @@ services:
+     - traefik.http.services.netbird-management.loadbalancer.server.scheme=h2c
+     environment:
+       - NETBIRD_STORE_ENGINE_POSTGRES_DSN=$NETBIRD_STORE_ENGINE_POSTGRES_DSN
 +      # AmneziaWG obfuscation settings (optional, if not set standard WireGuard is used)
 +      - NETBIRD_AMNEZIA_JC=$NETBIRD_AMNEZIA_JC
 +      - NETBIRD_AMNEZIA_JMIN=$NETBIRD_AMNEZIA_JMIN
@@ -1066,9 +1036,10 @@ diff --git a/infrastructure_files/docker-compose.yml.tmpl.traefik b/infrastructu
    # Coturn
    coturn:
 diff --git a/infrastructure_files/getting-started-enterprise.sh b/infrastructure_files/getting-started-enterprise.sh
+index fa36ad44d..8c5f63fd2 100755
 --- a/infrastructure_files/getting-started-enterprise.sh
 +++ b/infrastructure_files/getting-started-enterprise.sh
-@@ -729,4 +729,31 @@ NETBIRD_TRAEFIK_IP=${TRAEFIK_IP}
+@@ -854,6 +854,33 @@ NETBIRD_TRAEFIK_IP=${TRAEFIK_IP}
  # Image tags. Default to "latest"
  NETBIRD_DASHBOARD_TAG=${NETBIRD_DASHBOARD_TAG:-latest}
  NETBIRD_SERVER_TAG=${NETBIRD_SERVER_TAG:-latest}
@@ -1100,7 +1071,9 @@ diff --git a/infrastructure_files/getting-started-enterprise.sh b/infrastructure
 +NETBIRD_AMNEZIA_RANDOM_TRAILERS=${NETBIRD_AMNEZIA_RANDOM_TRAILERS:-}
 +NETBIRD_AMNEZIA_DISABLE_COOKIES=${NETBIRD_AMNEZIA_DISABLE_COOKIES:-}
  EOF
-@@ -961,5 +988,30 @@ render_compose_server() {
+ 
+   if [[ "$NETBIRD_TRAFFIC_FLOW" == "yes" ]]; then
+@@ -1157,6 +1184,31 @@ EOF
      environment:
        - NB_LICENSE_KEY=${NETBIRD_LICENSE_KEY}
        - NETBIRD_LICENSE_SERVER_BASE_URL=${NETBIRD_LICENSE_SERVER_BASE_URL}
@@ -1131,10 +1104,14 @@ diff --git a/infrastructure_files/getting-started-enterprise.sh b/infrastructure
 +      - NETBIRD_AMNEZIA_DISABLE_COOKIES=${NETBIRD_AMNEZIA_DISABLE_COOKIES:-}
  
  EOF
+   return
 diff --git a/infrastructure_files/getting-started.sh b/infrastructure_files/getting-started.sh
+index 6bc372880..88d297a88 100755
 --- a/infrastructure_files/getting-started.sh
 +++ b/infrastructure_files/getting-started.sh
-@@ -981,2 +981,28 @@ services:
+@@ -1188,6 +1188,32 @@ ${dashboard_appsec_middleware}      - traefik.http.routers.netbird-dashboard.pri
+       - netbird_data:/var/lib/netbird
+       - ./config.yaml:/etc/netbird/config.yaml
      command: ["--config", "/etc/netbird/config.yaml"]
 +    environment:
 +      - NETBIRD_AMNEZIA_JC=\${NETBIRD_AMNEZIA_JC:-}
@@ -1163,7 +1140,11 @@ diff --git a/infrastructure_files/getting-started.sh b/infrastructure_files/gett
 +      - NETBIRD_AMNEZIA_RANDOM_TRAILERS=\${NETBIRD_AMNEZIA_RANDOM_TRAILERS:-}
 +      - NETBIRD_AMNEZIA_DISABLE_COOKIES=\${NETBIRD_AMNEZIA_DISABLE_COOKIES:-}
      labels:
-@@ -1202,2 +1228,28 @@ services:
+       - traefik.enable=true
+       # gRPC router (needs h2c backend for HTTP/2 cleartext)
+@@ -1409,6 +1435,32 @@ $(if [[ -n "$tls_labels" ]]; then echo "      - traefik.http.routers.netbird-das
+       - netbird_data:/var/lib/netbird
+       - ./config.yaml:/etc/netbird/config.yaml
      command: ["--config", "/etc/netbird/config.yaml"]
 +    environment:
 +      - NETBIRD_AMNEZIA_JC=\${NETBIRD_AMNEZIA_JC:-}
@@ -1192,7 +1173,11 @@ diff --git a/infrastructure_files/getting-started.sh b/infrastructure_files/gett
 +      - NETBIRD_AMNEZIA_RANDOM_TRAILERS=\${NETBIRD_AMNEZIA_RANDOM_TRAILERS:-}
 +      - NETBIRD_AMNEZIA_DISABLE_COOKIES=\${NETBIRD_AMNEZIA_DISABLE_COOKIES:-}
      labels:
-@@ -1282,2 +1334,28 @@ services:
+       - traefik.enable=true
+       # gRPC router (needs h2c backend for HTTP/2 cleartext)
+@@ -1489,6 +1541,32 @@ services:
+       - netbird_data:/var/lib/netbird
+       - ./config.yaml:/etc/netbird/config.yaml
      command: ["--config", "/etc/netbird/config.yaml"]
 +    environment:
 +      - NETBIRD_AMNEZIA_JC=\${NETBIRD_AMNEZIA_JC:-}
@@ -1221,12 +1206,13 @@ diff --git a/infrastructure_files/getting-started.sh b/infrastructure_files/gett
 +      - NETBIRD_AMNEZIA_RANDOM_TRAILERS=\${NETBIRD_AMNEZIA_RANDOM_TRAILERS:-}
 +      - NETBIRD_AMNEZIA_DISABLE_COOKIES=\${NETBIRD_AMNEZIA_DISABLE_COOKIES:-}
      logging:
+       driver: "json-file"
+       options:
 diff --git a/infrastructure_files/migrate-to-enterprise.sh b/infrastructure_files/migrate-to-enterprise.sh
+index 5b9dc0d1b..eaf2de16e 100755
 --- a/infrastructure_files/migrate-to-enterprise.sh
 +++ b/infrastructure_files/migrate-to-enterprise.sh
-@@ -346,5 +346,30 @@ services:
-   ${COMBINED_SERVICE}:
-     image: \${NETBIRD_SERVER_IMAGE:-ghcr.io/netbirdio/netbird-server-cloud:latest}
+@@ -366,6 +366,31 @@ services:
      environment:
        NB_LICENSE_KEY: \${NB_LICENSE_KEY}
        NETBIRD_LICENSE_SERVER_BASE_URL: \${NETBIRD_LICENSE_SERVER_BASE_URL}
@@ -1255,10 +1241,16 @@ diff --git a/infrastructure_files/migrate-to-enterprise.sh b/infrastructure_file
 +      NETBIRD_AMNEZIA_HEADER_PROTECTION_KEY: \${NETBIRD_AMNEZIA_HEADER_PROTECTION_KEY:-}
 +      NETBIRD_AMNEZIA_RANDOM_TRAILERS: \${NETBIRD_AMNEZIA_RANDOM_TRAILERS:-}
 +      NETBIRD_AMNEZIA_DISABLE_COOKIES: \${NETBIRD_AMNEZIA_DISABLE_COOKIES:-}
+ EOF
+ 
+   # An existing Postgres is already wired up by the operator's own compose file,
 diff --git a/infrastructure_files/migrate.sh b/infrastructure_files/migrate.sh
+index 972f838b9..ff966ea93 100755
 --- a/infrastructure_files/migrate.sh
 +++ b/infrastructure_files/migrate.sh
-@@ -919,2 +919,28 @@ services:
+@@ -907,6 +907,32 @@ services:
+       - netbird_data:/var/lib/netbird
+       - ./config.yaml:/etc/netbird/config.yaml
      command: ["--config", "/etc/netbird/config.yaml"]
 +    environment:
 +      - NETBIRD_AMNEZIA_JC=\${NETBIRD_AMNEZIA_JC:-}
@@ -1287,7 +1279,11 @@ diff --git a/infrastructure_files/migrate.sh b/infrastructure_files/migrate.sh
 +      - NETBIRD_AMNEZIA_RANDOM_TRAILERS=\${NETBIRD_AMNEZIA_RANDOM_TRAILERS:-}
 +      - NETBIRD_AMNEZIA_DISABLE_COOKIES=\${NETBIRD_AMNEZIA_DISABLE_COOKIES:-}
      labels:
-@@ -1006,2 +1032,28 @@ services:
+       - traefik.enable=true
+       # gRPC router (needs h2c backend for HTTP/2 cleartext)
+@@ -994,6 +1020,32 @@ services:
+       - netbird_data:/var/lib/netbird
+       - ./config.yaml:/etc/netbird/config.yaml
      command: ["--config", "/etc/netbird/config.yaml"]
 +    environment:
 +      - NETBIRD_AMNEZIA_JC=\${NETBIRD_AMNEZIA_JC:-}
@@ -1316,14 +1312,16 @@ diff --git a/infrastructure_files/migrate.sh b/infrastructure_files/migrate.sh
 +      - NETBIRD_AMNEZIA_RANDOM_TRAILERS=\${NETBIRD_AMNEZIA_RANDOM_TRAILERS:-}
 +      - NETBIRD_AMNEZIA_DISABLE_COOKIES=\${NETBIRD_AMNEZIA_DISABLE_COOKIES:-}
      logging:
+       driver: "json-file"
+       options:
 diff --git a/infrastructure_files/setup.env.example b/infrastructure_files/setup.env.example
+index 382e1e18c..b7c38cca8 100644
 --- a/infrastructure_files/setup.env.example
 +++ b/infrastructure_files/setup.env.example
-@@ -94,6 +94,40 @@ NETBIRD_DISABLE_ANONYMOUS_METRICS=false
- NETBIRD_MGMT_DNS_DOMAIN=netbird.selfhosted
+@@ -95,6 +95,40 @@ NETBIRD_MGMT_DNS_DOMAIN=netbird.selfhosted
  # Disable default all-to-all policy for new accounts
  NETBIRD_MGMT_DISABLE_DEFAULT_POLICY=false
-+# -------------------------------------------
+ # -------------------------------------------
 +# AmneziaWG obfuscation settings (optional)
 +# -------------------------------------------
 +# JC, JMIN, JMAX, and S1-S4: decimal integers.
@@ -1357,11 +1355,12 @@ diff --git a/infrastructure_files/setup.env.example b/infrastructure_files/setup
 +NETBIRD_AMNEZIA_HEADER_PROTECTION_KEY=""
 +NETBIRD_AMNEZIA_RANDOM_TRAILERS=""
 +NETBIRD_AMNEZIA_DISABLE_COOKIES=""
- # -------------------------------------------
++# -------------------------------------------
  # Relay settings
  # -------------------------------------------
+ # Relay server domain. e.g. relay.mydomain.com
 diff --git a/management/Dockerfile.multistage b/management/Dockerfile.multistage
-index 5d037f1b1..800c65686 100644
+index 1e9d11227..dd64c9027 100644
 --- a/management/Dockerfile.multistage
 +++ b/management/Dockerfile.multistage
 @@ -5,11 +5,13 @@ WORKDIR /app
@@ -1380,7 +1379,7 @@ index 5d037f1b1..800c65686 100644
  RUN apt update && apt install -y ca-certificates && rm -fr /var/cache/apt
  ENTRYPOINT [ "/go/bin/netbird-mgmt","management"]
 diff --git a/management/internals/shared/grpc/conversion.go b/management/internals/shared/grpc/conversion.go
-index 96bd9f1f4..68ac3e42c 100644
+index 7ff501c67..dab571e38 100644
 --- a/management/internals/shared/grpc/conversion.go
 +++ b/management/internals/shared/grpc/conversion.go
 @@ -10,6 +10,7 @@ import (
@@ -1391,14 +1390,14 @@ index 96bd9f1f4..68ac3e42c 100644
  	"google.golang.org/protobuf/types/known/timestamppb"
  
  	integrationsConfig "github.com/netbirdio/management-integrations/integrations/config"
-@@ -17,6 +18,7 @@ import (
- 	"github.com/netbirdio/netbird/client/ssh/auth"
+@@ -18,6 +19,7 @@ import (
  
  	"github.com/netbirdio/netbird/management/internals/controllers/network_map/controller/cache"
-+	"github.com/netbirdio/netbird/management/server/amneziawg"
  	nbconfig "github.com/netbirdio/netbird/management/internals/server/config"
++	"github.com/netbirdio/netbird/management/server/amneziawg"
  	"github.com/netbirdio/netbird/management/server/types"
  	"github.com/netbirdio/netbird/shared/management/networkmap"
+ 	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
 @@ -27,12 +29,16 @@ import (
  
  const (
@@ -1431,8 +1430,8 @@ index 96bd9f1f4..68ac3e42c 100644
  }
  
  // toNetbirdConfig converts the server configuration to the wire representation. It returns
-@@ -130,6 +142,44 @@ func toPeerConfig(peer *nmdata.Peer, network *nmdata.Network, dnsName string, se
- 		sshConfig.JwtConfig = buildJWTConfig(httpConfig, deviceFlowConfig)
+@@ -127,6 +139,44 @@ func toPeerConfig(peer *nmdata.Peer, network *nmdata.Network, dnsName string, se
+ 		JwtConfig:  buildJWTConfig(httpConfig, deviceFlowConfig),
  	}
  
 +	amneziaConfig := &proto.AmneziaConfig{
@@ -1476,10 +1475,12 @@ index 96bd9f1f4..68ac3e42c 100644
  	peerConfig := &proto.PeerConfig{
  		Address:                         fmt.Sprintf("%s/%d", peer.IP.String(), netmask),
  		SshConfig:                       sshConfig,
-@@ -140,6 +190,15 @@ func toPeerConfig(peer *nmdata.Peer, network *nmdata.Network, dnsName string, se
+@@ -137,7 +187,16 @@ func toPeerConfig(peer *nmdata.Peer, network *nmdata.Network, dnsName string, se
  			Version:      settings.AutoUpdateVersion,
  			AlwaysUpdate: settings.AutoUpdateAlways,
  		},
+-		PqMlkemMode: types.ProtoPQMLKEMMode(peer, types.PQMLKEMMode(settings.PQMLKEMMode)),
++		PqMlkemMode:   types.ProtoPQMLKEMMode(peer, types.PQMLKEMMode(settings.PQMLKEMMode)),
 +		AmneziaConfig: amneziaConfig,
 +	}
 +
@@ -1492,7 +1493,7 @@ index 96bd9f1f4..68ac3e42c 100644
  	}
  
  	if peer.SupportsIPv6() && peer.IPv6.IsValid() && network.NetV6.IP != nil {
-@@ -153,6 +212,27 @@ func toPeerConfig(peer *nmdata.Peer, network *nmdata.Network, dnsName string, se
+@@ -151,6 +210,27 @@ func toPeerConfig(peer *nmdata.Peer, network *nmdata.Network, dnsName string, se
  	return peerConfig
  }
  
@@ -1696,22 +1697,22 @@ index 000000000..8a5a6d07b
 +	return os.Getenv(name) == "true"
 +}
 diff --git a/shared/management/proto/management.proto b/shared/management/proto/management.proto
-index c3d75af11..546e3f565 100644
+index 458c9722a..5d4592682 100644
 --- a/shared/management/proto/management.proto
 +++ b/shared/management/proto/management.proto
-@@ -423,6 +423,9 @@ message PeerConfig {
- 
-   // IPv6 overlay address as compact bytes: 16 bytes IP + 1 byte prefix length.
-   bytes address_v6 = 9;
+@@ -451,6 +451,9 @@ message PeerConfig {
+   // non-zero value only to peers advertising PeerCapabilityPQMLKEM, and sets it on
+   // every PeerConfig: a PeerConfig without it clears the floor.
+   PQMLKEMMode pqMlkemMode = 12;
 +
 +  // AmneziaWG obfuscation configuration. If not set, standard WireGuard is used.
 +  optional AmneziaConfig amneziaConfig = 2047;
  }
  
  message AutoUpdateSettings {
-@@ -1241,3 +1244,73 @@ message UserIDList {
- message PeerIndexSet {
-   repeated uint32 peer_indexes = 1;
+@@ -1379,3 +1382,73 @@ enum PQMLKEMMode {
+   // Run ML-KEM and block traffic to a peer until the ML-KEM key is established.
+   PQMLKEMModeStrict = 2;
  }
 +
 +// AmneziaConfig contains AmneziaWG obfuscation parameters.

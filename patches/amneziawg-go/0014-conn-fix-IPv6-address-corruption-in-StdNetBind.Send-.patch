@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jeremy Klinger <74569846+jtklinger@users.noreply.github.com>
+Date: Fri, 16 Oct 2026 07:36:35 -0400
+Subject: [PATCH] conn: fix IPv6 address corruption in StdNetBind.Send() (#24)
+
+Ensure the IP slice is properly sized before copying address bytes when reusing
+objects from the udpAddrPool. Previously, copying before resizing could
+truncate IPv6 addresses and leave leftover bytes from previous uses, causing
+datagrams to be sent to incorrect addresses.
+
+
+(cherry picked from commit b45f43da38b46f0e3dd104c59deb09594d77c6de)
+
+Signed-off-by: Salomakhin Timur <mp2720@proton.me>
+Co-authored-by: Salomakhin Timur <mp2720@proton.me>
+---
+ conn/bind_std.go | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/conn/bind_std.go b/conn/bind_std.go
+index 80b20e3..fc75cb4 100644
+--- a/conn/bind_std.go
++++ b/conn/bind_std.go
+@@ -383,12 +383,12 @@ func (s *StdNetBind) Send(bufs [][]byte, endpoint Endpoint) error {
+ 	defer s.udpAddrPool.Put(ua)
+ 	if is6 {
+ 		as16 := endpoint.DstIP().As16()
+-		copy(ua.IP, as16[:])
+ 		ua.IP = ua.IP[:16]
++		copy(ua.IP, as16[:])
+ 	} else {
+ 		as4 := endpoint.DstIP().As4()
+-		copy(ua.IP, as4[:])
+ 		ua.IP = ua.IP[:4]
++		copy(ua.IP, as4[:])
+ 	}
+ 	ua.Port = int(endpoint.(*StdNetEndpoint).Port())
+ 	var (

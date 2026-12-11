@@ -95,14 +95,15 @@ regenerate_protos() {
 replace_imports() {
   while IFS= read -r rel; do
     local file="$NETBIRD_DIR/$rel"
-    perl -0pi -e 's#golang\.zx2c4\.com/wireguard/(?!wgctrl|windows)#github.com/amnezia-vpn/amneziawg-go/v3/#g;' "$file"
+    perl -0pi -e 's#github\.com/netbirdio/wireguard-go/#github.com/amnezia-vpn/amneziawg-go/v3/#g; s#golang\.zx2c4\.com/wireguard/(?!wgctrl|windows)#github.com/amnezia-vpn/amneziawg-go/v3/#g;' "$file"
   done < <(git -C "$NETBIRD_DIR" ls-files '*.go' 'go.mod')
 
   pushd "$NETBIRD_DIR" >/dev/null
   go mod edit -dropreplace=golang.zx2c4.com/wireguard || true
+  go mod edit -dropreplace=github.com/netbirdio/wireguard-go || true
+  go mod edit -droprequire=github.com/netbirdio/wireguard-go || true
   go mod edit -dropreplace=github.com/amnezia-vpn/amneziawg-go || true
   go mod edit -replace=github.com/amnezia-vpn/amneziawg-go/v3="$AWG_GO_DIR"
-  go mod edit -require=github.com/cloudflare/circl@v1.3.3
   go mod edit -replace=github.com/cloudflare/circl=codeberg.org/cunicu/circl@v0.0.0-20230801113412-fec58fc7b5f6
   go mod tidy
   popd >/dev/null
@@ -111,7 +112,7 @@ replace_imports() {
   count="$(
     (
       git -C "$NETBIRD_DIR" grep -nE \
-        "github.com/amnezia-vpn/amneziawg-go|golang.zx2c4.com/wireguard" \
+        "github.com/amnezia-vpn/amneziawg-go|github.com/netbirdio/wireguard-go|golang.zx2c4.com/wireguard" \
         -- '*.go' 'go.mod' || true
     ) | wc -l | tr -d ' '
   )"
