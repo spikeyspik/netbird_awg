@@ -5,7 +5,7 @@ Subject: [PATCH] client/updater: disable signature checks on downloads
 
 
 diff --git a/client/internal/updater/installer/installer_common.go b/client/internal/updater/installer/installer_common.go
-index 8e44bee82..718f581be 100644
+index f917424b8..b1a9bfdca 100644
 --- a/client/internal/updater/installer/installer_common.go
 +++ b/client/internal/updater/installer/installer_common.go
 @@ -17,7 +17,6 @@ import (
@@ -16,7 +16,7 @@ index 8e44bee82..718f581be 100644
  )
  
  type Installer struct {
-@@ -70,16 +69,6 @@ func (u *Installer) RunInstallation(ctx context.Context, targetVersion string) (
+@@ -73,16 +72,6 @@ func (u *Installer) RunInstallation(ctx context.Context, targetVersion string) (
  			return err
  		}
  

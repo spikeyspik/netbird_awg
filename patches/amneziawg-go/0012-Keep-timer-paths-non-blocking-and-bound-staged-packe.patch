@@ -59,11 +59,11 @@ checks the keepalive still returns.
 ---
  device/constants.go       |   1 +
  device/peer.go            |   7 +-
- device/pool_block_test.go | 128 +++++++++++++++++++++++++----
+ device/pool_block_test.go | 135 ++++++++++++++++++++++++++----
  device/receive.go         |   2 +-
- device/send.go            | 168 +++++++++++++++++++++++++++-----------
+ device/send.go            | 170 +++++++++++++++++++++++++++-----------
  device/timers.go          |   4 +-
- 6 files changed, 242 insertions(+), 68 deletions(-)
+ 6 files changed, 251 insertions(+), 68 deletions(-)
 
 diff --git a/device/constants.go b/device/constants.go
 index bf8f81c..73bc763 100644
@@ -94,10 +94,10 @@ index 2bcb16c..5dd65f6 100644
  
  	cookieGenerator             CookieGenerator
 diff --git a/device/pool_block_test.go b/device/pool_block_test.go
-index 8b30473..a02d94b 100644
+index a8cf29f..ad6b6f0 100644
 --- a/device/pool_block_test.go
 +++ b/device/pool_block_test.go
-@@ -134,29 +134,127 @@ func TestSendKeepaliveWithExhaustedPool(t *testing.T) {
+@@ -134,29 +134,134 @@ func TestSendKeepaliveWithExhaustedPool(t *testing.T) {
  	}
  }
  
@@ -126,16 +126,16 @@ index 8b30473..a02d94b 100644
  	if !ok {
 -		t.Fatal("pool exhausted before the test started")
 +		t.Fatal("container pool exhausted before the test started")
- 	}
--	container.elems = append(container.elems, elem)
--	peer.queue.staged <- container
++	}
 +	for i := 0; i < perBatch; i++ {
 +		elem, ok := dev.TryNewOutboundElement()
 +		if !ok {
 +			t.Fatal("buffer pool exhausted before the test started")
 +		}
 +		container.elems = append(container.elems, elem)
-+	}
+ 	}
+-	container.elems = append(container.elems, elem)
+-	peer.queue.staged <- container
 +	peer.StagePackets(container)
 +}
 +
@@ -164,6 +164,13 @@ index 8b30473..a02d94b 100644
 +func TestStagePacketsBoundedPerPeer(t *testing.T) {
 +	dev, peer := newCappedDevice(t, 4096)
 +	peer.FlushStagedPackets()
++
++	// Wait for the TUN reader and both channel-bind receivers to check out their
++	// eager read buffers so the baseline does not shift mid-test.
++	wantIdle := uint32(3 * dev.BatchSize())
++	for deadline := time.Now().Add(time.Second); poolInUse(dev.pool.messageBuffers) < wantIdle && time.Now().Before(deadline); {
++		time.Sleep(time.Millisecond)
++	}
 +
 +	const batches, perBatch = 40, 16
 +	before := poolInUse(dev.pool.messageBuffers)
@@ -254,10 +261,10 @@ index b34a25b..d1901f8 100644
  }
  
 diff --git a/device/send.go b/device/send.go
-index 45efe94..166c28b 100644
+index 4d73144..b84632b 100644
 --- a/device/send.go
 +++ b/device/send.go
-@@ -90,6 +90,25 @@ func (device *Device) TryNewOutboundElement() (*QueueOutboundElement, bool) {
+@@ -92,6 +92,25 @@ func (device *Device) TryNewOutboundElement() (*QueueOutboundElement, bool) {
  	return elem, true
  }
  
@@ -283,7 +290,7 @@ index 45efe94..166c28b 100644
  // clearPointers clears elem fields that contain pointers.
  // This makes the garbage collector's life easier and
  // avoids accidentally keeping other objects around unnecessarily.
-@@ -101,13 +120,16 @@ func (elem *QueueOutboundElement) clearPointers() {
+@@ -103,13 +122,16 @@ func (elem *QueueOutboundElement) clearPointers() {
  	elem.peer = nil
  }
  
@@ -302,7 +309,7 @@ index 45efe94..166c28b 100644
  }
  
  // stageKeepalive queues one keepalive packet, or gives up if the buffer pool is
-@@ -136,22 +158,20 @@ func (peer *Peer) stageKeepalive() {
+@@ -138,22 +160,20 @@ func (peer *Peer) stageKeepalive() {
  	elemsContainer.elems = append(elemsContainer.elems, elem)
  	select {
  	case peer.queue.staged <- elemsContainer:
@@ -333,7 +340,7 @@ index 45efe94..166c28b 100644
  		peer.timers.handshakeAttempts.Store(0)
  		peer.timers.maxHandshakeAttempts.Store(peer.device.maxHandshakeAttemps())
  	}
-@@ -365,7 +385,7 @@ func (peer *Peer) keepKeyFreshSending() {
+@@ -367,7 +387,7 @@ func (peer *Peer) keepKeyFreshSending() {
  	}
  	nonce := keypair.sendNonce.Load()
  	if nonce > RekeyAfterMessages || (keypair.isInitiator && time.Since(keypair.created) > peer.device.keyRefreshTimeoutSending()) {
@@ -342,7 +349,7 @@ index 45efe94..166c28b 100644
  	}
  }
  
-@@ -484,26 +504,55 @@ func (device *Device) RoutineReadFromTUN() {
+@@ -486,26 +506,57 @@ func (device *Device) RoutineReadFromTUN() {
  	}
  }
  
@@ -358,12 +365,14 @@ index 45efe94..166c28b 100644
 +			break
 +		}
 +	}
++	n := int32(len(elems.elems))
  	for {
++		peer.queue.stagedPackets.Add(n)
  		select {
  		case peer.queue.staged <- elems:
-+			peer.queue.stagedPackets.Add(int32(len(elems.elems)))
  			return
  		default:
++			peer.queue.stagedPackets.Add(-n)
  		}
 -		select {
 -		case tooOld := <-peer.queue.staged:
@@ -375,9 +384,9 @@ index 45efe94..166c28b 100644
 -		default:
 -		}
 +		peer.dropOldestStaged()
- 	}
- }
- 
++	}
++}
++
 +// dropOldestStaged discards the oldest staged batch, returning its buffers to
 +// the pool. It reports false if nothing was staged.
 +func (peer *Peer) dropOldestStaged() bool {
@@ -388,9 +397,9 @@ index 45efe94..166c28b 100644
 +		return true
 +	default:
 +		return false
-+	}
-+}
-+
+ 	}
+ }
+ 
 +// SendStagedPackets hands the staged packets to the encryption and
 +// transmission queues, waiting for room when they are full.
  func (peer *Peer) SendStagedPackets() {
@@ -407,7 +416,7 @@ index 45efe94..166c28b 100644
  top:
  	if len(peer.queue.staged) == 0 || !peer.device.isUp() {
  		return
-@@ -511,11 +560,6 @@ top:
+@@ -513,11 +564,6 @@ top:
  
  	keypair := peer.keypairs.Current()
  	if keypair == nil || keypair.sendNonce.Load() >= RejectAfterMessages || time.Since(keypair.created) >= peer.device.keychainExpireTime() {
@@ -419,7 +428,7 @@ index 45efe94..166c28b 100644
  		peer.SendHandshakeInitiation(false)
  		return
  	}
-@@ -524,6 +568,7 @@ top:
+@@ -526,6 +572,7 @@ top:
  		var elemsContainerOOO *QueueOutboundElementsContainer
  		select {
  		case elemsContainer := <-peer.queue.staged:
@@ -427,7 +436,7 @@ index 45efe94..166c28b 100644
  			i := 0
  			for _, elem := range elemsContainer.elems {
  				elem.peer = peer
-@@ -531,7 +576,12 @@ top:
+@@ -533,7 +580,12 @@ top:
  				if elem.nonce >= RejectAfterMessages {
  					keypair.sendNonce.Store(RejectAfterMessages)
  					if elemsContainerOOO == nil {
@@ -441,7 +450,7 @@ index 45efe94..166c28b 100644
  					}
  					elemsContainerOOO.elems = append(elemsContainerOOO.elems, elem)
  					continue
-@@ -556,14 +606,9 @@ top:
+@@ -558,14 +610,9 @@ top:
  
  			// add to parallel and sequential queue
  			if peer.isRunning.Load() {
@@ -458,7 +467,7 @@ index 45efe94..166c28b 100644
  			}
  
  			if elemsContainerOOO != nil {
-@@ -575,18 +620,41 @@ top:
+@@ -577,18 +624,41 @@ top:
  	}
  }
  
@@ -511,7 +520,7 @@ index 45efe94..166c28b 100644
  	}
  }
  
-@@ -753,8 +821,14 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
+@@ -768,8 +838,14 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
  			device.PutOutboundElementsContainer(elemsContainer)
  			continue
  		}
@@ -525,10 +534,10 @@ index 45efe94..166c28b 100644
 +		}
 +		dataSent := false
  		for _, elem := range elemsContainer.elems {
- 			if !elem.isKeepalive {
- 				dataSent = true
+ 			if elem.packet == nil {
+ 				// encryption failed
 diff --git a/device/timers.go b/device/timers.go
-index 890c96b..4a5499d 100644
+index 91e5318..bebe4ea 100644
 --- a/device/timers.go
 +++ b/device/timers.go
 @@ -105,7 +105,7 @@ func expiredRetransmitHandshake(peer *Peer, d time.Duration) {

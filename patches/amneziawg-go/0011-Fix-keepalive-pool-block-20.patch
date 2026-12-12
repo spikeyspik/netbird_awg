@@ -70,14 +70,14 @@ of hanging the package.
  device/pool_block_test.go | 278 ++++++++++++++++++++++++++++++++++++++
  device/pools.go           |  47 +++++++
  device/receive.go         |   2 +-
- device/send.go            |  82 +++++++++--
+ device/send.go            |  84 ++++++++++--
  device/timers.go          |   4 +-
- 5 files changed, 395 insertions(+), 18 deletions(-)
+ 5 files changed, 397 insertions(+), 18 deletions(-)
  create mode 100644 device/pool_block_test.go
 
 diff --git a/device/pool_block_test.go b/device/pool_block_test.go
 new file mode 100644
-index 0000000..8b30473
+index 0000000..a8cf29f
 --- /dev/null
 +++ b/device/pool_block_test.go
 @@ -0,0 +1,278 @@
@@ -95,8 +95,8 @@ index 0000000..8b30473
 +	"testing"
 +	"time"
 +
-+	"golang.zx2c4.com/wireguard/conn/bindtest"
-+	"golang.zx2c4.com/wireguard/tun/tuntest"
++	"github.com/amnezia-vpn/amneziawg-go/v3/conn/bindtest"
++	"github.com/amnezia-vpn/amneziawg-go/v3/tun/tuntest"
 +)
 +
 +// newCappedDevice brings up a Device whose pools are capped, with a single peer
@@ -452,10 +452,10 @@ index d1901f8..b34a25b 100644
  }
  
 diff --git a/device/send.go b/device/send.go
-index bd51f5f..45efe94 100644
+index b2a9b5e..4d73144 100644
 --- a/device/send.go
 +++ b/device/send.go
-@@ -72,6 +72,24 @@ func (device *Device) NewOutboundElement() *QueueOutboundElement {
+@@ -72,6 +72,26 @@ func (device *Device) NewOutboundElement() *QueueOutboundElement {
  	return elem
  }
  
@@ -473,6 +473,8 @@ index bd51f5f..45efe94 100644
 +	}
 +	elem.buffer = buffer
 +	elem.nonce = 0
++	elem.padding = device.paddings.transport.Load()
++	elem.isKeepalive = false
 +	// keypair and peer were cleared (if necessary) by clearPointers.
 +	return elem, true
 +}
@@ -480,7 +482,7 @@ index bd51f5f..45efe94 100644
  // clearPointers clears elem fields that contain pointers.
  // This makes the garbage collector's life easier and
  // avoids accidentally keeping other objects around unnecessarily.
-@@ -87,24 +105,53 @@ func (elem *QueueOutboundElement) clearPointers() {
+@@ -87,24 +107,53 @@ func (elem *QueueOutboundElement) clearPointers() {
   */
  func (peer *Peer) SendKeepalive() {
  	if len(peer.queue.staged) == 0 && peer.isRunning.Load() {
@@ -514,11 +516,11 @@ index bd51f5f..45efe94 100644
 +// one costs nothing and the next tick retries.
 +func (peer *Peer) stageKeepalive() {
 +	elem, ok := peer.device.TryNewOutboundElement()
-+	elem.isKeepalive = true
 +	if !ok {
 +		peer.device.log.Verbosef("%v - Skipping keepalive, buffer pool exhausted", peer)
 +		return
 +	}
++	elem.isKeepalive = true
 +	elemsContainer, ok := peer.device.TryGetOutboundElementsContainer()
 +	if !ok {
 +		peer.device.PutMessageBuffer(elem.buffer)
@@ -548,7 +550,7 @@ index bd51f5f..45efe94 100644
  		peer.timers.handshakeAttempts.Store(0)
  		peer.timers.maxHandshakeAttempts.Store(peer.device.maxHandshakeAttemps())
  	}
-@@ -318,7 +365,7 @@ func (peer *Peer) keepKeyFreshSending() {
+@@ -318,7 +367,7 @@ func (peer *Peer) keepKeyFreshSending() {
  	}
  	nonce := keypair.sendNonce.Load()
  	if nonce > RekeyAfterMessages || (keypair.isInitiator && time.Since(keypair.created) > peer.device.keyRefreshTimeoutSending()) {
@@ -557,7 +559,7 @@ index bd51f5f..45efe94 100644
  	}
  }
  
-@@ -464,6 +511,11 @@ top:
+@@ -464,6 +513,11 @@ top:
  
  	keypair := peer.keypairs.Current()
  	if keypair == nil || keypair.sendNonce.Load() >= RejectAfterMessages || time.Since(keypair.created) >= peer.device.keychainExpireTime() {
@@ -570,7 +572,7 @@ index bd51f5f..45efe94 100644
  		return
  	}
 diff --git a/device/timers.go b/device/timers.go
-index 4a5499d..890c96b 100644
+index bebe4ea..91e5318 100644
 --- a/device/timers.go
 +++ b/device/timers.go
 @@ -105,7 +105,7 @@ func expiredRetransmitHandshake(peer *Peer, d time.Duration) {

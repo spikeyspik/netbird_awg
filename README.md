@@ -21,7 +21,7 @@ one weekend, so treat it as a practical side project rather than a polished one.
 1. Install and configure a self-hosted NetBird deployment (follow the official NetBird docs).
 2. Replace either the `management` or `netbird-server` Docker container image with one of the images above.
 3. Update all peers to patched client versions.
-4. Configure AmneziaWG values. Leave them empty if you want to use vanilla WireGuard.
+4. Configure AmneziaWG values. Leave every value unset or empty to keep vanilla WireGuard behavior.
 
 ```dotenv
 # amnezia
@@ -30,6 +30,8 @@ NETBIRD_AMNEZIA_JMIN=
 NETBIRD_AMNEZIA_JMAX=
 NETBIRD_AMNEZIA_S1=
 NETBIRD_AMNEZIA_S2=
+NETBIRD_AMNEZIA_S3=
+NETBIRD_AMNEZIA_S4=
 NETBIRD_AMNEZIA_H1=
 NETBIRD_AMNEZIA_H2=
 NETBIRD_AMNEZIA_H3=
@@ -39,7 +41,28 @@ NETBIRD_AMNEZIA_I2=
 NETBIRD_AMNEZIA_I3=
 NETBIRD_AMNEZIA_I4=
 NETBIRD_AMNEZIA_I5=
+NETBIRD_AMNEZIA_REKEY_AFTER_TIME=
+NETBIRD_AMNEZIA_REKEY_TIMEOUT=
+NETBIRD_AMNEZIA_REJECT_AFTER_TIME=
+NETBIRD_AMNEZIA_KEEPALIVE_TIMEOUT=
+NETBIRD_AMNEZIA_MAX_HANDSHAKE_ATTEMPTS=
+NETBIRD_AMNEZIA_CONTENT_PADDING_ADDITION=
+NETBIRD_AMNEZIA_HEADER_PROTECTION_KEY=
+NETBIRD_AMNEZIA_RANDOM_TRAILERS=
+NETBIRD_AMNEZIA_DISABLE_COOKIES=
 ```
+
+- With legacy templates, set the values in `setup.env`.
+- With the standard getting-started script, export the values before running it or put them in the adjacent Compose
+  `.env`.
+- With enterprise or migration-generated stacks, provide the values during generation. If the stack has a generated
+  `.env`, you can edit it afterward and recreate `netbird-server`.
+- `JC`, `JMIN`, `JMAX`, and `S1` through `S4` are decimal integers.
+- `H1` through `H4`, the rekey/reject/keepalive values, `MAX_HANDSHAKE_ATTEMPTS`, and
+  `CONTENT_PADDING_ADDITION` accept one unsigned decimal integer or `min-max`.
+- `I1` through `I5` are strings; `HEADER_PROTECTION_KEY` is a base64-encoded 32-byte key; booleans are `true` or
+  `false`.
+- These settings apply instance-wide. Leaving them unset or empty preserves vanilla WireGuard.
 
 ## Good to Know
 
