@@ -1,0 +1,2394 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: spikeyspik <24636111+spikeyspik@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:57:06 +0300
+Subject: [PATCH] client: support Linux amneziawg kernel module with userspace
+ fallback
+
+---
+ .../configurer/amnezia_kernel_freebsd.go      |  14 +
+ .../iface/configurer/amnezia_kernel_linux.go  | 918 ++++++++++++++++++
+ .../configurer/amnezia_kernel_linux_test.go   | 654 +++++++++++++
+ .../iface/configurer/amnezia_kernel_other.go  |   8 +
+ client/iface/configurer/kernel_unix.go        |  49 +-
+ client/iface/device/device_kernel_unix.go     |  70 +-
+ client/iface/device/kernel_module_linux.go    |  33 +-
+ client/iface/device/kernel_module_nonlinux.go |   5 +
+ client/iface/device/wg_link_freebsd.go        |   4 +
+ client/iface/device/wg_link_linux.go          |  15 +-
+ client/iface/iface.go                         |   1 +
+ client/iface/iface_create.go                  |  32 +-
+ client/iface/iface_new_linux.go               |  95 +-
+ client/iface/iface_new_linux_test.go          | 194 ++++
+ client/internal/connect.go                    |   7 +-
+ 15 files changed, 2047 insertions(+), 52 deletions(-)
+ create mode 100644 client/iface/configurer/amnezia_kernel_freebsd.go
+ create mode 100644 client/iface/configurer/amnezia_kernel_linux.go
+ create mode 100644 client/iface/configurer/amnezia_kernel_linux_test.go
+ create mode 100644 client/iface/configurer/amnezia_kernel_other.go
+ create mode 100644 client/iface/iface_new_linux_test.go
+
+diff --git a/client/iface/configurer/amnezia_kernel_freebsd.go b/client/iface/configurer/amnezia_kernel_freebsd.go
+new file mode 100644
+index 000000000..c9ed243ca
+--- /dev/null
++++ b/client/iface/configurer/amnezia_kernel_freebsd.go
+@@ -0,0 +1,14 @@
++//go:build freebsd
++
++package configurer
++
++import "errors"
++
++var errAmneziaKernelUnsupported = errors.New("amneziawg kernel module is not supported on FreeBSD")
++
++// NewAmneziaKernelConfigurer is a stub on FreeBSD where amneziawg.ko is unavailable.
++func NewAmneziaKernelConfigurer(deviceName string, amneziaConfig AmneziaConfig) *KernelConfigurer {
++	return newKernelConfigurerWithAmnezia(deviceName, amneziaConfig, func() (wgClient, error) {
++		return nil, errAmneziaKernelUnsupported
++	})
++}
+diff --git a/client/iface/configurer/amnezia_kernel_linux.go b/client/iface/configurer/amnezia_kernel_linux.go
+new file mode 100644
+index 000000000..6fd0f1f50
+--- /dev/null
++++ b/client/iface/configurer/amnezia_kernel_linux.go
+@@ -0,0 +1,918 @@
++//go:build linux && !android
++
++package configurer
++
++import (
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"math"
++	"net"
++	"os"
++	"strconv"
++	"sync"
++	"time"
++
++	"github.com/mdlayher/genetlink"
++	"github.com/mdlayher/netlink"
++	"golang.org/x/sys/unix"
++	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
++)
++
++const (
++	amneziaGenlName = "amneziawg"
++
++	awgCmdGetDevice = 0
++	awgCmdSetDevice = 1
++
++	// Device attributes (enum wgdevice_attribute in amneziawg-linux-kernel-module).
++	awgDeviceAIfindex              = 1
++	awgDeviceAIfname               = 2
++	awgDeviceAPrivateKey           = 3
++	awgDeviceAPublicKey            = 4
++	awgDeviceAFlags                = 5
++	awgDeviceAListenPort           = 6
++	awgDeviceAFwmark               = 7
++	awgDeviceAPeers                = 8
++	awgDeviceAJc                   = 9
++	awgDeviceAJmin                 = 10
++	awgDeviceAJmax                 = 11
++	awgDeviceAS1                   = 12
++	awgDeviceAS2                   = 13
++	awgDeviceAH1                   = 14
++	awgDeviceAH2                   = 15
++	awgDeviceAH3                   = 16
++	awgDeviceAH4                   = 17
++	awgDeviceAPeer                 = 18 // unused
++	awgDeviceAS3                   = 19
++	awgDeviceAS4                   = 20
++	awgDeviceAI1                   = 21
++	awgDeviceAI2                   = 22
++	awgDeviceAI3                   = 23
++	awgDeviceAI4                   = 24
++	awgDeviceAI5                   = 25
++	awgDeviceAHeaderProtectionKey  = 26
++	awgDeviceAContentPaddingAdd    = 27
++	awgDeviceARekeyAfterTime       = 28
++	awgDeviceARekeyTimeout         = 29
++	awgDeviceARejectAfterTime      = 30
++	awgDeviceAKeepaliveTimeout     = 31
++	awgDeviceAMaxHandshakeAttempts = 32
++	awgDeviceARandomTrailers       = 33
++	awgDeviceADisableCookies       = 34
++
++	awgDeviceFReplacePeers = 1 << 0
++
++	// Peer attributes (enum wgpeer_attribute).
++	awgPeerAPublicKey              = 1
++	awgPeerAPresharedKey           = 2
++	awgPeerAFlags                  = 3
++	awgPeerAEndpoint               = 4
++	awgPeerAPersistentKeepaliveInt = 5
++	awgPeerALastHandshakeTime      = 6
++	awgPeerARxBytes                = 7
++	awgPeerATxBytes                = 8
++	awgPeerAAllowedIPs             = 9
++	awgPeerAProtocolVersion        = 10
++
++	awgPeerFRemoveMe          = 1 << 0
++	awgPeerFReplaceAllowedIPs = 1 << 1
++	awgPeerFUpdateOnly        = 1 << 2
++
++	// AllowedIP attributes (enum wgallowedip_attribute).
++	awgAllowedIPAFamily   = 1
++	awgAllowedIPAIPAddr   = 2
++	awgAllowedIPACIDRMask = 3
++	awgAllowedIPAFlags    = 4
++
++	awgAllowedIPFRemoveMe = 1 << 0
++
++	// Batch limits matching wgctrl to stay within netlink message size limits.
++	awgIPBatchChunk   = 256
++	awgPeerBatchChunk = 32
++
++	sizeofSockaddrInet4  = 16
++	sizeofSockaddrInet6  = 28
++	sizeofKernelTimespec = 16
++
++	maxAmneziaDumpAttempts = 3
++)
++
++var (
++	_ wgClient        = (*amneziaKernelClient)(nil)
++	_ amneziaWGClient = (*amneziaKernelClient)(nil)
++
++	errAmneziaDumpInterrupted = errors.New("amneziawg: netlink dump interrupted")
++)
++
++// NewAmneziaKernelConfigurer creates a KernelConfigurer backed by the Linux
++// "amneziawg" Generic Netlink family that applies amneziaConfig on interface setup.
++func NewAmneziaKernelConfigurer(deviceName string, amneziaConfig AmneziaConfig) *KernelConfigurer {
++	return newKernelConfigurerWithAmnezia(deviceName, amneziaConfig, func() (wgClient, error) {
++		return newAmneziaKernelClient()
++	})
++}
++
++// AmneziaKernelSupportsConfig reports whether the loaded Linux amneziawg kernel
++// module Generic Netlink family supports all parameters in conf.
++func AmneziaKernelSupportsConfig(conf AmneziaConfig) bool {
++	c, err := genetlink.Dial(nil)
++	if err != nil {
++		return false
++	}
++	defer func() {
++		_ = c.Close()
++	}()
++
++	f, err := c.GetFamily(amneziaGenlName)
++	if err != nil {
++		return false
++	}
++	return amneziaKernelVersionSupports(f.Version, conf)
++}
++
++func amneziaKernelVersionSupports(version uint8, conf AmneziaConfig) bool {
++	if version < 1 || version > 3 {
++		return false
++	}
++	if conf == nil || conf.IsEmpty() {
++		return true
++	}
++
++	if jc := conf.GetJc(); jc < 0 || jc > math.MaxUint16 {
++		return false
++	}
++	if jmin := conf.GetJmin(); jmin < 0 || jmin > math.MaxUint16 {
++		return false
++	}
++	if jmax := conf.GetJmax(); jmax < 0 || jmax > math.MaxUint16 {
++		return false
++	}
++	if s1 := conf.GetS1(); s1 < 0 || s1 > math.MaxUint16 {
++		return false
++	}
++	if s2 := conf.GetS2(); s2 < 0 || s2 > math.MaxUint16 {
++		return false
++	}
++	s3, s4 := conf.GetS3(), conf.GetS4()
++	if s3 > math.MaxUint16 || s4 > math.MaxUint16 {
++		return false
++	}
++
++	needsV2 := s3 > 0 || s4 > 0 ||
++		conf.GetI1() != "" || conf.GetI2() != "" || conf.GetI3() != "" ||
++		conf.GetI4() != "" || conf.GetI5() != ""
++
++	hRanges := [4][2]uint32{}
++	hRanges[0][0], hRanges[0][1] = conf.GetH1()
++	hRanges[1][0], hRanges[1][1] = conf.GetH2()
++	hRanges[2][0], hRanges[2][1] = conf.GetH3()
++	hRanges[3][0], hRanges[3][1] = conf.GetH4()
++	for _, r := range hRanges {
++		lo, hi := r[0], r[1]
++		if lo == 0 && hi > 0 {
++			return false
++		}
++		if hi > 0 && lo > hi {
++			return false
++		}
++		if hi > 0 && hi != lo {
++			needsV2 = true
++		}
++	}
++	if needsV2 && version < 2 {
++		return false
++	}
++
++	needsV3 := conf.GetHeaderProtectionKey() != [32]byte{} ||
++		conf.GetRandomTrailers() ||
++		conf.GetDisableCookies()
++
++	u16Ranges := [6][2]uint32{}
++	u16Ranges[0][0], u16Ranges[0][1] = conf.GetContentPaddingAddition()
++	u16Ranges[1][0], u16Ranges[1][1] = conf.GetRekeyAfterTime()
++	u16Ranges[2][0], u16Ranges[2][1] = conf.GetRekeyTimeout()
++	u16Ranges[3][0], u16Ranges[3][1] = conf.GetRejectAfterTime()
++	u16Ranges[4][0], u16Ranges[4][1] = conf.GetKeepaliveTimeout()
++	u16Ranges[5][0], u16Ranges[5][1] = conf.GetMaxHandshakeAttempts()
++	for _, r := range u16Ranges {
++		lo, hi := r[0], r[1]
++		if lo > math.MaxUint16 || hi > math.MaxUint16 {
++			return false
++		}
++		if hi > 0 && lo > hi {
++			return false
++		}
++		if lo > 0 || hi > 0 {
++			needsV3 = true
++		}
++	}
++	if needsV3 && version < 3 {
++		return false
++	}
++
++	return true
++}
++
++type amneziaKernelClient struct {
++	mu     sync.Mutex
++	c      *genetlink.Conn
++	family genetlink.Family
++}
++
++func newAmneziaKernelClient() (*amneziaKernelClient, error) {
++	c, err := genetlink.Dial(nil)
++	if err != nil {
++		return nil, err
++	}
++
++	for _, o := range []netlink.ConnOption{
++		netlink.ExtendedAcknowledge,
++		netlink.GetStrictCheck,
++	} {
++		_ = c.SetOption(o, true)
++	}
++
++	f, err := c.GetFamily(amneziaGenlName)
++	if err != nil {
++		_ = c.Close()
++		return nil, fmt.Errorf("get generic netlink family %q: %w", amneziaGenlName, err)
++	}
++	if f.Version < 1 || f.Version > 3 {
++		_ = c.Close()
++		return nil, fmt.Errorf("unsupported amneziawg generic netlink version %d", f.Version)
++	}
++
++	return &amneziaKernelClient{
++		c:      c,
++		family: f,
++	}, nil
++}
++
++func (c *amneziaKernelClient) Close() error {
++	return c.c.Close()
++}
++
++func (c *amneziaKernelClient) Device(name string) (*wgtypes.Device, error) {
++	if name == "" {
++		return nil, os.ErrNotExist
++	}
++
++	ae := netlink.NewAttributeEncoder()
++	ae.String(awgDeviceAIfname, name)
++	b, err := ae.Encode()
++	if err != nil {
++		return nil, err
++	}
++
++	for attempt := 0; attempt < maxAmneziaDumpAttempts; attempt++ {
++		msgs, interrupted, err := c.executeDump(awgCmdGetDevice, netlink.Request|netlink.Dump, b)
++		if err != nil {
++			return nil, err
++		}
++		if interrupted {
++			continue
++		}
++		return parseAmneziaDevice(c.family.Version, msgs)
++	}
++
++	return nil, errAmneziaDumpInterrupted
++}
++
++func (c *amneziaKernelClient) ConfigureDevice(name string, cfg wgtypes.Config) error {
++	if name == "" {
++		return os.ErrNotExist
++	}
++
++	for _, batch := range buildAmneziaBatches(cfg) {
++		attrs, err := encodeAmneziaConfigAttrs(c.family.Version, name, batch)
++		if err != nil {
++			return err
++		}
++		if _, err := c.execute(awgCmdSetDevice, netlink.Request|netlink.Acknowledge, attrs); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func (c *amneziaKernelClient) ConfigureAmnezia(name string, conf AmneziaConfig) error {
++	if name == "" {
++		return os.ErrNotExist
++	}
++	if conf == nil || conf.IsEmpty() {
++		return nil
++	}
++
++	attrs, err := encodeAmneziaDeviceAttrs(c.family.Version, name, conf)
++	if err != nil {
++		return err
++	}
++	_, err = c.execute(awgCmdSetDevice, netlink.Request|netlink.Acknowledge, attrs)
++	return err
++}
++
++func (c *amneziaKernelClient) execute(command uint8, flags netlink.HeaderFlags, attrb []byte) ([]genetlink.Message, error) {
++	msg := genetlink.Message{
++		Header: genetlink.Header{
++			Command: command,
++			Version: c.family.Version,
++		},
++		Data: attrb,
++	}
++
++	c.mu.Lock()
++	msgs, err := c.c.Execute(msg, c.family.ID, flags)
++	c.mu.Unlock()
++	if err != nil {
++		return nil, normalizeNetlinkError(err)
++	}
++	return msgs, nil
++}
++
++func (c *amneziaKernelClient) executeDump(command uint8, flags netlink.HeaderFlags, attrb []byte) ([]genetlink.Message, bool, error) {
++	msg := genetlink.Message{
++		Header: genetlink.Header{
++			Command: command,
++			Version: c.family.Version,
++		},
++		Data: attrb,
++	}
++
++	c.mu.Lock()
++	defer c.mu.Unlock()
++
++	req, err := c.c.Send(msg, c.family.ID, flags)
++	if err != nil {
++		return nil, false, normalizeNetlinkError(err)
++	}
++
++	gmsgs, nmsgs, err := c.c.Receive()
++	if err != nil {
++		return nil, false, normalizeNetlinkError(err)
++	}
++
++	if err := netlink.Validate(req, nmsgs); err != nil {
++		return nil, false, normalizeNetlinkError(err)
++	}
++
++	for _, nm := range nmsgs {
++		if nm.Header.Flags&netlink.DumpInterrupted != 0 {
++			return nil, true, nil
++		}
++	}
++
++	return gmsgs, false, nil
++}
++
++func normalizeNetlinkError(err error) error {
++	if err == nil {
++		return nil
++	}
++	var oerr *netlink.OpError
++	if !errors.As(err, &oerr) {
++		return err
++	}
++	switch oerr.Err {
++	case unix.ENODEV, unix.ENOTSUP:
++		return fmt.Errorf("%w: %w", os.ErrNotExist, err)
++	default:
++		return err
++	}
++}
++
++func encodeAmneziaDeviceAttrs(version uint8, name string, conf AmneziaConfig) ([]byte, error) {
++	if !amneziaKernelVersionSupports(version, conf) {
++		return nil, fmt.Errorf("amneziawg kernel netlink v%d does not support configured parameters", version)
++	}
++
++	ae := netlink.NewAttributeEncoder()
++	ae.String(awgDeviceAIfname, name)
++
++	if conf == nil || conf.IsEmpty() {
++		return ae.Encode()
++	}
++
++	if jc := conf.GetJc(); jc > 0 {
++		ae.Uint16(awgDeviceAJc, uint16(jc))
++		if jmin := conf.GetJmin(); jmin > 0 {
++			ae.Uint16(awgDeviceAJmin, uint16(jmin))
++		}
++		if jmax := conf.GetJmax(); jmax > 0 {
++			ae.Uint16(awgDeviceAJmax, uint16(jmax))
++		}
++	}
++	if s1 := conf.GetS1(); s1 > 0 {
++		ae.Uint16(awgDeviceAS1, uint16(s1))
++	}
++	if s2 := conf.GetS2(); s2 > 0 {
++		ae.Uint16(awgDeviceAS2, uint16(s2))
++	}
++
++	h1Min, h1Max := conf.GetH1()
++	encodeHAttr(ae, version, awgDeviceAH1, h1Min, h1Max)
++	h2Min, h2Max := conf.GetH2()
++	encodeHAttr(ae, version, awgDeviceAH2, h2Min, h2Max)
++	h3Min, h3Max := conf.GetH3()
++	encodeHAttr(ae, version, awgDeviceAH3, h3Min, h3Max)
++	h4Min, h4Max := conf.GetH4()
++	encodeHAttr(ae, version, awgDeviceAH4, h4Min, h4Max)
++
++	if version >= 2 {
++		if s3 := conf.GetS3(); s3 > 0 {
++			ae.Uint16(awgDeviceAS3, uint16(s3))
++		}
++		if s4 := conf.GetS4(); s4 > 0 {
++			ae.Uint16(awgDeviceAS4, uint16(s4))
++		}
++		if v := conf.GetI1(); v != "" {
++			ae.String(awgDeviceAI1, v)
++		}
++		if v := conf.GetI2(); v != "" {
++			ae.String(awgDeviceAI2, v)
++		}
++		if v := conf.GetI3(); v != "" {
++			ae.String(awgDeviceAI3, v)
++		}
++		if v := conf.GetI4(); v != "" {
++			ae.String(awgDeviceAI4, v)
++		}
++		if v := conf.GetI5(); v != "" {
++			ae.String(awgDeviceAI5, v)
++		}
++	}
++
++	if version >= 3 {
++		if key := conf.GetHeaderProtectionKey(); key != [32]byte{} {
++			ae.Bytes(awgDeviceAHeaderProtectionKey, key[:])
++		}
++		lo, hi := conf.GetContentPaddingAddition()
++		encodeU16RangeAttr(ae, awgDeviceAContentPaddingAdd, lo, hi)
++		lo, hi = conf.GetRekeyAfterTime()
++		encodeU16RangeAttr(ae, awgDeviceARekeyAfterTime, lo, hi)
++		lo, hi = conf.GetRekeyTimeout()
++		encodeU16RangeAttr(ae, awgDeviceARekeyTimeout, lo, hi)
++		lo, hi = conf.GetRejectAfterTime()
++		encodeU16RangeAttr(ae, awgDeviceARejectAfterTime, lo, hi)
++		lo, hi = conf.GetKeepaliveTimeout()
++		encodeU16RangeAttr(ae, awgDeviceAKeepaliveTimeout, lo, hi)
++		lo, hi = conf.GetMaxHandshakeAttempts()
++		encodeU16RangeAttr(ae, awgDeviceAMaxHandshakeAttempts, lo, hi)
++
++		if conf.GetRandomTrailers() {
++			ae.Uint8(awgDeviceARandomTrailers, 1)
++		}
++		if conf.GetDisableCookies() {
++			ae.Uint8(awgDeviceADisableCookies, 1)
++		}
++	}
++
++	return ae.Encode()
++}
++
++func encodeHAttr(ae *netlink.AttributeEncoder, version uint8, attr uint16, lo, hi uint32) {
++	if lo == 0 {
++		return
++	}
++	if hi == 0 {
++		hi = lo
++	}
++	switch version {
++	case 1:
++		ae.Uint32(attr, lo)
++	case 2:
++		if lo == hi {
++			ae.String(attr, strconv.FormatUint(uint64(lo), 10))
++		} else {
++			ae.String(attr, fmt.Sprintf("%d-%d", lo, hi))
++		}
++	case 3:
++		ae.Uint64(attr, uint64(hi)<<32|uint64(lo))
++	}
++}
++
++func encodeU16RangeAttr(ae *netlink.AttributeEncoder, attr uint16, lo, hi uint32) {
++	if lo == 0 && hi == 0 {
++		return
++	}
++	if hi == 0 {
++		hi = lo
++	}
++	ae.Uint32(attr, uint32(hi)<<16|uint32(lo))
++}
++
++func encodeAmneziaConfigAttrs(version uint8, name string, cfg wgtypes.Config) ([]byte, error) {
++	ae := netlink.NewAttributeEncoder()
++	ae.String(awgDeviceAIfname, name)
++
++	if cfg.PrivateKey != nil {
++		ae.Bytes(awgDeviceAPrivateKey, (*cfg.PrivateKey)[:])
++	}
++	if cfg.ListenPort != nil {
++		ae.Uint16(awgDeviceAListenPort, uint16(*cfg.ListenPort))
++	}
++	if cfg.FirewallMark != nil {
++		ae.Uint32(awgDeviceAFwmark, uint32(*cfg.FirewallMark))
++	}
++	if cfg.ReplacePeers {
++		ae.Uint32(awgDeviceAFlags, awgDeviceFReplacePeers)
++	}
++	if len(cfg.Peers) > 0 {
++		ae.Nested(awgDeviceAPeers, func(nae *netlink.AttributeEncoder) error {
++			for i, p := range cfg.Peers {
++				nae.Nested(uint16(i), encodeAmneziaPeer(version, p))
++			}
++			return nil
++		})
++	}
++
++	return ae.Encode()
++}
++
++func shouldBatchAmneziaConfig(cfg wgtypes.Config) bool {
++	if len(cfg.Peers) > awgPeerBatchChunk {
++		return true
++	}
++	var ips int
++	for _, p := range cfg.Peers {
++		ips += len(p.AllowedIPs)
++	}
++	return ips > awgIPBatchChunk
++}
++
++func buildAmneziaBatches(cfg wgtypes.Config) []wgtypes.Config {
++	if !shouldBatchAmneziaConfig(cfg) {
++		return []wgtypes.Config{cfg}
++	}
++
++	base := cfg
++	base.Peers = nil
++
++	knownPeers := make(map[wgtypes.Key]struct{}, len(cfg.Peers))
++	batches := make([]wgtypes.Config, 0, len(cfg.Peers))
++	for _, p := range cfg.Peers {
++		batch := base
++		allowedIPs := p.AllowedIPs
++
++		for done := false; !done; {
++			var chunk []net.IPNet
++			if len(allowedIPs) <= awgIPBatchChunk {
++				chunk = make([]net.IPNet, len(allowedIPs))
++				copy(chunk, allowedIPs)
++				done = true
++			} else {
++				chunk = make([]net.IPNet, awgIPBatchChunk)
++				copy(chunk, allowedIPs[:awgIPBatchChunk])
++				allowedIPs = allowedIPs[awgIPBatchChunk:]
++			}
++
++			pcfg := wgtypes.PeerConfig{
++				PublicKey:  p.PublicKey,
++				UpdateOnly: p.UpdateOnly,
++				Remove:     p.Remove,
++				AllowedIPs: chunk,
++			}
++			if _, ok := knownPeers[p.PublicKey]; !ok {
++				knownPeers[p.PublicKey] = struct{}{}
++				pcfg.PresharedKey = p.PresharedKey
++				pcfg.Endpoint = p.Endpoint
++				pcfg.PersistentKeepaliveInterval = p.PersistentKeepaliveInterval
++				pcfg.ReplaceAllowedIPs = p.ReplaceAllowedIPs
++			}
++
++			batch.Peers = []wgtypes.PeerConfig{pcfg}
++			batches = append(batches, batch)
++		}
++	}
++
++	for i := 1; i < len(batches); i++ {
++		batches[i].ReplacePeers = false
++	}
++	return batches
++}
++
++func encodeAmneziaPeer(version uint8, p wgtypes.PeerConfig) func(ae *netlink.AttributeEncoder) error {
++	return func(ae *netlink.AttributeEncoder) error {
++		ae.Bytes(awgPeerAPublicKey, p.PublicKey[:])
++
++		var flags uint32
++		if p.Remove {
++			flags |= awgPeerFRemoveMe
++		}
++		if p.ReplaceAllowedIPs {
++			flags |= awgPeerFReplaceAllowedIPs
++		}
++		if p.UpdateOnly {
++			flags |= awgPeerFUpdateOnly
++		}
++		if flags != 0 {
++			ae.Uint32(awgPeerAFlags, flags)
++		}
++
++		if p.PresharedKey != nil {
++			ae.Bytes(awgPeerAPresharedKey, (*p.PresharedKey)[:])
++		}
++		if p.Endpoint != nil {
++			ae.Do(awgPeerAEndpoint, encodeAmneziaSockaddr(*p.Endpoint))
++		}
++		if p.PersistentKeepaliveInterval != nil {
++			secs := clampDurationSecondsToUint16(*p.PersistentKeepaliveInterval)
++			if version >= 3 {
++				ae.Uint32(awgPeerAPersistentKeepaliveInt, uint32(secs)<<16|uint32(secs))
++			} else {
++				ae.Uint16(awgPeerAPersistentKeepaliveInt, secs)
++			}
++		}
++		if len(p.AllowedIPs) > 0 {
++			ae.Nested(awgPeerAAllowedIPs, encodeAmneziaAllowedIPs(p.AllowedIPs))
++		}
++		return nil
++	}
++}
++
++func clampDurationSecondsToUint16(d time.Duration) uint16 {
++	if d <= 0 {
++		return 0
++	}
++	secs := int64(d / time.Second)
++	if secs > math.MaxUint16 {
++		return math.MaxUint16
++	}
++	return uint16(secs)
++}
++
++func encodeAmneziaSockaddr(endpoint net.UDPAddr) func() ([]byte, error) {
++	return func() ([]byte, error) {
++		if endpoint.IP.To16() == nil {
++			return nil, fmt.Errorf("amneziawg: invalid endpoint IP: %s", endpoint.IP.String())
++		}
++		if ip4 := endpoint.IP.To4(); ip4 != nil {
++			var buf [sizeofSockaddrInet4]byte
++			binary.NativeEndian.PutUint16(buf[0:2], unix.AF_INET)
++			binary.BigEndian.PutUint16(buf[2:4], uint16(endpoint.Port))
++			copy(buf[4:8], ip4)
++			return buf[:], nil
++		}
++
++		var buf [sizeofSockaddrInet6]byte
++		binary.NativeEndian.PutUint16(buf[0:2], unix.AF_INET6)
++		binary.BigEndian.PutUint16(buf[2:4], uint16(endpoint.Port))
++		copy(buf[8:24], endpoint.IP.To16())
++		if endpoint.Zone != "" {
++			scopeID, err := resolveZoneScopeID(endpoint.Zone)
++			if err != nil {
++				return nil, err
++			}
++			binary.NativeEndian.PutUint32(buf[24:28], scopeID)
++		}
++		return buf[:], nil
++	}
++}
++
++func resolveZoneScopeID(zone string) (uint32, error) {
++	if id, err := strconv.ParseUint(zone, 10, 32); err == nil {
++		return uint32(id), nil
++	}
++	ifi, err := net.InterfaceByName(zone)
++	if err != nil {
++		return 0, fmt.Errorf("amneziawg: resolve IPv6 zone %q: %w", zone, err)
++	}
++	if ifi.Index < 0 || uint64(ifi.Index) > math.MaxUint32 {
++		return 0, fmt.Errorf("amneziawg: invalid interface index %d for zone %q", ifi.Index, zone)
++	}
++	return uint32(ifi.Index), nil
++}
++
++func encodeAmneziaAllowedIPs(ipns []net.IPNet) func(ae *netlink.AttributeEncoder) error {
++	return func(ae *netlink.AttributeEncoder) error {
++		for i, ipn := range ipns {
++			if ipn.IP.To16() == nil {
++				return fmt.Errorf("amneziawg: invalid allowed IP: %s", ipn.IP.String())
++			}
++			family := uint16(unix.AF_INET6)
++			ipBytes := ipn.IP.To16()
++			if ip4 := ipn.IP.To4(); ip4 != nil {
++				family = unix.AF_INET
++				ipBytes = ip4
++			}
++			ones, _ := ipn.Mask.Size()
++
++			ae.Nested(uint16(i), func(nae *netlink.AttributeEncoder) error {
++				nae.Uint16(awgAllowedIPAFamily, family)
++				nae.Bytes(awgAllowedIPAIPAddr, ipBytes)
++				nae.Uint8(awgAllowedIPACIDRMask, uint8(ones))
++				return nil
++			})
++		}
++		return nil
++	}
++}
++
++func parseAmneziaDevice(version uint8, msgs []genetlink.Message) (*wgtypes.Device, error) {
++	var first wgtypes.Device
++	knownPeers := make(map[wgtypes.Key]int)
++
++	for i, m := range msgs {
++		d, err := parseAmneziaDeviceMessage(version, m)
++		if err != nil {
++			return nil, err
++		}
++		if i == 0 {
++			first = *d
++			for idx := range first.Peers {
++				knownPeers[first.Peers[idx].PublicKey] = idx
++			}
++			continue
++		}
++		for idx := range d.Peers {
++			if peerIdx, ok := knownPeers[d.Peers[idx].PublicKey]; ok {
++				first.Peers[peerIdx].AllowedIPs = append(first.Peers[peerIdx].AllowedIPs, d.Peers[idx].AllowedIPs...)
++			} else {
++				first.Peers = append(first.Peers, d.Peers[idx])
++				knownPeers[d.Peers[idx].PublicKey] = len(first.Peers) - 1
++			}
++		}
++	}
++
++	return &first, nil
++}
++
++func parseAmneziaDeviceMessage(version uint8, m genetlink.Message) (*wgtypes.Device, error) {
++	ad, err := netlink.NewAttributeDecoder(m.Data)
++	if err != nil {
++		return nil, err
++	}
++
++	d := wgtypes.Device{Type: wgtypes.LinuxKernel}
++	for ad.Next() {
++		switch ad.Type() {
++		case awgDeviceAIfname:
++			d.Name = ad.String()
++		case awgDeviceAPrivateKey:
++			ad.Do(parseAmneziaKey(&d.PrivateKey))
++		case awgDeviceAPublicKey:
++			ad.Do(parseAmneziaKey(&d.PublicKey))
++		case awgDeviceAListenPort:
++			d.ListenPort = int(ad.Uint16())
++		case awgDeviceAFwmark:
++			d.FirewallMark = int(ad.Uint32())
++		case awgDeviceAPeers:
++			ad.Nested(func(nad *netlink.AttributeDecoder) error {
++				d.Peers = make([]wgtypes.Peer, 0, nad.Len())
++				for nad.Next() {
++					nad.Nested(func(nnad *netlink.AttributeDecoder) error {
++						d.Peers = append(d.Peers, parseAmneziaPeer(version, nnad))
++						return nil
++					})
++				}
++				return nil
++			})
++		}
++	}
++
++	if err := ad.Err(); err != nil {
++		return nil, err
++	}
++	return &d, nil
++}
++
++func parseAmneziaPeer(version uint8, ad *netlink.AttributeDecoder) wgtypes.Peer {
++	var p wgtypes.Peer
++	for ad.Next() {
++		switch ad.Type() {
++		case awgPeerAPublicKey:
++			ad.Do(parseAmneziaKey(&p.PublicKey))
++		case awgPeerAPresharedKey:
++			ad.Do(parseAmneziaKey(&p.PresharedKey))
++		case awgPeerAEndpoint:
++			p.Endpoint = &net.UDPAddr{}
++			ad.Do(parseAmneziaSockaddr(p.Endpoint))
++		case awgPeerAPersistentKeepaliveInt:
++			if version >= 3 {
++				p.PersistentKeepaliveInterval = time.Duration(uint16(ad.Uint32())) * time.Second
++			} else {
++				p.PersistentKeepaliveInterval = time.Duration(ad.Uint16()) * time.Second
++			}
++		case awgPeerALastHandshakeTime:
++			ad.Do(parseAmneziaTimespec(&p.LastHandshakeTime))
++		case awgPeerARxBytes:
++			p.ReceiveBytes = int64(ad.Uint64())
++		case awgPeerATxBytes:
++			p.TransmitBytes = int64(ad.Uint64())
++		case awgPeerAAllowedIPs:
++			ad.Nested(parseAmneziaAllowedIPs(&p.AllowedIPs))
++		case awgPeerAProtocolVersion:
++			p.ProtocolVersion = int(ad.Uint32())
++		}
++	}
++	return p
++}
++
++func parseAmneziaAllowedIPs(ipns *[]net.IPNet) func(ad *netlink.AttributeDecoder) error {
++	return func(ad *netlink.AttributeDecoder) error {
++		*ipns = make([]net.IPNet, 0, ad.Len())
++		for ad.Next() {
++			ad.Nested(func(nad *netlink.AttributeDecoder) error {
++				var (
++					ipn    net.IPNet
++					mask   int
++					family int
++				)
++				for nad.Next() {
++					switch nad.Type() {
++					case awgAllowedIPAIPAddr:
++						nad.Do(parseAmneziaAddr(&ipn.IP))
++					case awgAllowedIPACIDRMask:
++						mask = int(nad.Uint8())
++					case awgAllowedIPAFamily:
++						family = int(nad.Uint16())
++					}
++				}
++				if err := nad.Err(); err != nil {
++					return err
++				}
++				switch family {
++				case unix.AF_INET:
++					ipn.Mask = net.CIDRMask(mask, 32)
++				case unix.AF_INET6:
++					ipn.Mask = net.CIDRMask(mask, 128)
++				}
++				*ipns = append(*ipns, ipn)
++				return nil
++			})
++		}
++		return nil
++	}
++}
++
++func parseAmneziaKey(key *wgtypes.Key) func(b []byte) error {
++	return func(b []byte) error {
++		k, err := wgtypes.NewKey(b)
++		if err != nil {
++			return err
++		}
++		*key = k
++		return nil
++	}
++}
++
++func parseAmneziaAddr(ip *net.IP) func(b []byte) error {
++	return func(b []byte) error {
++		switch len(b) {
++		case net.IPv4len, net.IPv6len:
++			*ip = make(net.IP, len(b))
++			copy(*ip, b)
++			return nil
++		default:
++			return fmt.Errorf("amneziawg: unexpected IP address size: %d", len(b))
++		}
++	}
++}
++
++func parseAmneziaSockaddr(endpoint *net.UDPAddr) func(b []byte) error {
++	return func(b []byte) error {
++		switch len(b) {
++		case sizeofSockaddrInet4:
++			ip := make(net.IP, net.IPv4len)
++			copy(ip, b[4:8])
++			*endpoint = net.UDPAddr{
++				IP:   ip,
++				Port: int(binary.BigEndian.Uint16(b[2:4])),
++			}
++			return nil
++		case sizeofSockaddrInet6:
++			ip := make(net.IP, net.IPv6len)
++			copy(ip, b[8:24])
++			var zone string
++			if scopeID := binary.NativeEndian.Uint32(b[24:28]); scopeID != 0 {
++				if ifi, err := net.InterfaceByIndex(int(scopeID)); err == nil && ifi.Name != "" {
++					zone = ifi.Name
++				} else {
++					zone = strconv.FormatUint(uint64(scopeID), 10)
++				}
++			}
++			*endpoint = net.UDPAddr{
++				IP:   ip,
++				Port: int(binary.BigEndian.Uint16(b[2:4])),
++				Zone: zone,
++			}
++			return nil
++		default:
++			return fmt.Errorf("amneziawg: unexpected sockaddr size: %d", len(b))
++		}
++	}
++}
++
++func parseAmneziaTimespec(t *time.Time) func(b []byte) error {
++	return func(b []byte) error {
++		if len(b) != sizeofKernelTimespec {
++			return fmt.Errorf("amneziawg: unexpected timespec size: %d", len(b))
++		}
++		sec := int64(binary.NativeEndian.Uint64(b[0:8]))
++		nsec := int64(binary.NativeEndian.Uint64(b[8:16]))
++		if sec > 0 || nsec > 0 {
++			*t = time.Unix(sec, nsec)
++		}
++		return nil
++	}
++}
+diff --git a/client/iface/configurer/amnezia_kernel_linux_test.go b/client/iface/configurer/amnezia_kernel_linux_test.go
+new file mode 100644
+index 000000000..268a7cfb1
+--- /dev/null
++++ b/client/iface/configurer/amnezia_kernel_linux_test.go
+@@ -0,0 +1,654 @@
++//go:build linux && !android
++
++package configurer
++
++import (
++	"encoding/binary"
++	"math"
++	"net"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/mdlayher/genetlink"
++	"github.com/mdlayher/netlink"
++	"github.com/mdlayher/netlink/nlenc"
++	"github.com/mdlayher/netlink/nltest"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"golang.org/x/sys/unix"
++	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
++
++	"github.com/netbirdio/netbird/client/internal/amneziawg"
++)
++
++func TestAmneziaKernelVersionSupports(t *testing.T) {
++	awg15 := amneziawg.AmneziaConfig{
++		Jc:    4,
++		Jmin:  50,
++		Jmax:  1000,
++		S1:    30,
++		S2:    40,
++		H1Min: 100001,
++		H2Min: 200002,
++		H2Max: 200002,
++		H3Min: 300003,
++		H4Min: 400004,
++	}
++	awg20RangedH := awg15
++	awg20RangedH.H1Max = 199999
++
++	awg20S3S4 := awg15
++	awg20S3S4.S3 = 16
++	awg20S3S4.S4 = 32
++
++	awg20I1 := awg15
++	awg20I1.I1 = "<b 0xc700000001><rc 8>"
++
++	awg31HPK := awg20RangedH
++	awg31HPK.HeaderProtectionKey = [32]byte{1, 2, 3, 4}
++
++	awg31Timers := awg20RangedH
++	awg31Timers.RekeyAfterTimeMin = 100
++	awg31Timers.RekeyAfterTimeMax = 150
++	awg31Timers.ContentPaddingAdditionMin = 0
++	awg31Timers.ContentPaddingAdditionMax = 64
++
++	awg31Trailers := awg20RangedH
++	awg31Trailers.RandomTrailers = true
++
++	awg31Cookies := awg20RangedH
++	awg31Cookies.DisableCookies = true
++
++	outOfRangeTimer := awg31Timers
++	outOfRangeTimer.RekeyAfterTimeMax = math.MaxUint16 + 1
++
++	outOfRangeJc := awg15
++	outOfRangeJc.Jc = math.MaxUint16 + 1
++
++	invertedH := awg15
++	invertedH.H1Min = 500
++	invertedH.H1Max = 400
++
++	tests := []struct {
++		name    string
++		version uint8
++		cfg     AmneziaConfig
++		want    bool
++	}{
++		{"v0 rejected", 0, awg15, false},
++		{"v4 rejected", 4, awg15, false},
++		{"empty config on v1", 1, amneziawg.AmneziaConfig{}, true},
++		{"AWG 1.5 on v1", 1, awg15, true},
++		{"AWG 1.5 on v2", 2, awg15, true},
++		{"AWG 1.5 on v3", 3, awg15, true},
++		{"AWG 2.0 ranged H rejected on v1", 1, awg20RangedH, false},
++		{"AWG 2.0 ranged H accepted on v2", 2, awg20RangedH, true},
++		{"AWG 2.0 S3/S4 rejected on v1", 1, awg20S3S4, false},
++		{"AWG 2.0 S3/S4 accepted on v2", 2, awg20S3S4, true},
++		{"AWG 2.0 I1 rejected on v1", 1, awg20I1, false},
++		{"AWG 2.0 I1 accepted on v2", 2, awg20I1, true},
++		{"AWG 3.1 HPK rejected on v2", 2, awg31HPK, false},
++		{"AWG 3.1 HPK accepted on v3", 3, awg31HPK, true},
++		{"AWG 3.1 timers/padding rejected on v2", 2, awg31Timers, false},
++		{"AWG 3.1 timers/padding accepted on v3", 3, awg31Timers, true},
++		{"AWG 3.1 random trailers rejected on v2", 2, awg31Trailers, false},
++		{"AWG 3.1 random trailers accepted on v3", 3, awg31Trailers, true},
++		{"AWG 3.1 disable cookies rejected on v2", 2, awg31Cookies, false},
++		{"AWG 3.1 disable cookies accepted on v3", 3, awg31Cookies, true},
++		{"u16_range_t overflow rejected on v3", 3, outOfRangeTimer, false},
++		{"jc uint16 overflow rejected", 3, outOfRangeJc, false},
++		{"inverted H range rejected", 2, invertedH, false},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			assert.Equal(t, tc.want, amneziaKernelVersionSupports(tc.version, tc.cfg))
++		})
++	}
++}
++
++func decodeAttrMap(t *testing.T, raw []byte) map[uint16][]byte {
++	t.Helper()
++	ad, err := netlink.NewAttributeDecoder(raw)
++	require.NoError(t, err)
++	out := make(map[uint16][]byte)
++	for ad.Next() {
++		b := ad.Bytes()
++		cp := make([]byte, len(b))
++		copy(cp, b)
++		out[ad.Type()] = cp
++	}
++	require.NoError(t, ad.Err())
++	return out
++}
++
++func TestEncodeAmneziaDeviceAttrsV1(t *testing.T) {
++	cfg := amneziawg.AmneziaConfig{
++		Jc:    3,
++		Jmin:  40,
++		Jmax:  80,
++		S1:    15,
++		S2:    25,
++		H1Min: 1111,
++		H2Min: 2222,
++		H2Max: 2222,
++		H3Min: 3333,
++		H4Min: 4444,
++	}
++
++	raw, err := encodeAmneziaDeviceAttrs(1, "wt0", cfg)
++	require.NoError(t, err)
++	attrs := decodeAttrMap(t, raw)
++
++	assert.Equal(t, []byte("wt0\x00"), attrs[awgDeviceAIfname])
++	assert.Equal(t, uint16(3), binary.NativeEndian.Uint16(attrs[awgDeviceAJc]))
++	assert.Equal(t, uint16(40), binary.NativeEndian.Uint16(attrs[awgDeviceAJmin]))
++	assert.Equal(t, uint16(80), binary.NativeEndian.Uint16(attrs[awgDeviceAJmax]))
++	assert.Equal(t, uint16(15), binary.NativeEndian.Uint16(attrs[awgDeviceAS1]))
++	assert.Equal(t, uint16(25), binary.NativeEndian.Uint16(attrs[awgDeviceAS2]))
++	assert.Equal(t, uint32(1111), binary.NativeEndian.Uint32(attrs[awgDeviceAH1]))
++	assert.Equal(t, uint32(2222), binary.NativeEndian.Uint32(attrs[awgDeviceAH2]))
++	assert.Equal(t, uint32(3333), binary.NativeEndian.Uint32(attrs[awgDeviceAH3]))
++	assert.Equal(t, uint32(4444), binary.NativeEndian.Uint32(attrs[awgDeviceAH4]))
++	assert.NotContains(t, attrs, uint16(awgDeviceAS3))
++	assert.NotContains(t, attrs, uint16(awgDeviceARandomTrailers))
++
++	// When JC == 0, JMIN and JMAX must be omitted.
++	cfgNoJc := amneziawg.AmneziaConfig{Jmin: 40, Jmax: 80, S1: 15}
++	rawNoJc, err := encodeAmneziaDeviceAttrs(1, "wt0", cfgNoJc)
++	require.NoError(t, err)
++	attrsNoJc := decodeAttrMap(t, rawNoJc)
++	assert.NotContains(t, attrsNoJc, uint16(awgDeviceAJc))
++	assert.NotContains(t, attrsNoJc, uint16(awgDeviceAJmin))
++	assert.NotContains(t, attrsNoJc, uint16(awgDeviceAJmax))
++	assert.Equal(t, uint16(15), binary.NativeEndian.Uint16(attrsNoJc[awgDeviceAS1]))
++}
++
++func TestEncodeAmneziaDeviceAttrsV2(t *testing.T) {
++	cfg := amneziawg.AmneziaConfig{
++		Jc:    5,
++		Jmin:  10,
++		Jmax:  50,
++		S1:    10,
++		S2:    20,
++		S3:    30,
++		S4:    40,
++		H1Min: 1000,
++		H1Max: 2000,
++		H2Min: 3000, // max==0 -> scalar string "3000"
++		H3Min: 4000,
++		H3Max: 4000, // lo==hi -> scalar string "4000"
++		H4Min: 5000,
++		H4Max: 6000,
++		I1:    "<b 0xdeadbeef>",
++		I5:    "<r 16>",
++	}
++
++	raw, err := encodeAmneziaDeviceAttrs(2, "wt0", cfg)
++	require.NoError(t, err)
++	attrs := decodeAttrMap(t, raw)
++
++	assert.Equal(t, uint16(30), binary.NativeEndian.Uint16(attrs[awgDeviceAS3]))
++	assert.Equal(t, uint16(40), binary.NativeEndian.Uint16(attrs[awgDeviceAS4]))
++	assert.Equal(t, []byte("1000-2000\x00"), attrs[awgDeviceAH1])
++	assert.Equal(t, []byte("3000\x00"), attrs[awgDeviceAH2])
++	assert.Equal(t, []byte("4000\x00"), attrs[awgDeviceAH3])
++	assert.Equal(t, []byte("5000-6000\x00"), attrs[awgDeviceAH4])
++	assert.Equal(t, []byte("<b 0xdeadbeef>\x00"), attrs[awgDeviceAI1])
++	assert.NotContains(t, attrs, uint16(awgDeviceAI2))
++	assert.Equal(t, []byte("<r 16>\x00"), attrs[awgDeviceAI5])
++	assert.NotContains(t, attrs, uint16(awgDeviceARandomTrailers))
++}
++
++func TestEncodeAmneziaDeviceAttrsV3(t *testing.T) {
++	var hpk [32]byte
++	for i := range hpk {
++		hpk[i] = byte(i + 1)
++	}
++	cfg := amneziawg.AmneziaConfig{
++		H1Min:                     100,
++		H1Max:                     200,
++		H2Min:                     300, // max==0 -> hi=lo=300
++		HeaderProtectionKey:       hpk,
++		ContentPaddingAdditionMin: 0,
++		ContentPaddingAdditionMax: 64,
++		RekeyAfterTimeMin:         120,
++		RekeyAfterTimeMax:         180,
++		RekeyTimeoutMin:           5, // max==0 -> hi=lo=5
++		RejectAfterTimeMin:        180,
++		RejectAfterTimeMax:        240,
++		KeepaliveTimeoutMin:       10,
++		KeepaliveTimeoutMax:       15,
++		MaxHandshakeAttemptsMin:   3,
++		MaxHandshakeAttemptsMax:   6,
++		RandomTrailers:            true,
++		DisableCookies:            false,
++	}
++
++	raw, err := encodeAmneziaDeviceAttrs(3, "wt0", cfg)
++	require.NoError(t, err)
++	attrs := decodeAttrMap(t, raw)
++
++	assert.Equal(t, uint64(200)<<32|uint64(100), binary.NativeEndian.Uint64(attrs[awgDeviceAH1]))
++	assert.Equal(t, uint64(300)<<32|uint64(300), binary.NativeEndian.Uint64(attrs[awgDeviceAH2]))
++	assert.Equal(t, hpk[:], attrs[awgDeviceAHeaderProtectionKey])
++	assert.Equal(t, uint32(64)<<16|uint32(0), binary.NativeEndian.Uint32(attrs[awgDeviceAContentPaddingAdd]))
++	assert.Equal(t, uint32(180)<<16|uint32(120), binary.NativeEndian.Uint32(attrs[awgDeviceARekeyAfterTime]))
++	assert.Equal(t, uint32(5)<<16|uint32(5), binary.NativeEndian.Uint32(attrs[awgDeviceARekeyTimeout]))
++	assert.Equal(t, uint32(240)<<16|uint32(180), binary.NativeEndian.Uint32(attrs[awgDeviceARejectAfterTime]))
++	assert.Equal(t, uint32(15)<<16|uint32(10), binary.NativeEndian.Uint32(attrs[awgDeviceAKeepaliveTimeout]))
++	assert.Equal(t, uint32(6)<<16|uint32(3), binary.NativeEndian.Uint32(attrs[awgDeviceAMaxHandshakeAttempts]))
++	assert.Equal(t, []byte{1}, attrs[awgDeviceARandomTrailers])
++	assert.NotContains(t, attrs, uint16(awgDeviceADisableCookies), "false DisableCookies must be omitted for early v3 modules")
++
++	cfgBothFalse := amneziawg.AmneziaConfig{
++		H1Min:               100,
++		H1Max:               200,
++		HeaderProtectionKey: hpk,
++	}
++	rawFalse, err := encodeAmneziaDeviceAttrs(3, "wt0", cfgBothFalse)
++	require.NoError(t, err)
++	attrsFalse := decodeAttrMap(t, rawFalse)
++	assert.NotContains(t, attrsFalse, uint16(awgDeviceARandomTrailers), "false RandomTrailers must be omitted for early v3 modules")
++	assert.NotContains(t, attrsFalse, uint16(awgDeviceADisableCookies), "false DisableCookies must be omitted for early v3 modules")
++
++	cfgCookiesOnly := cfgBothFalse
++	cfgCookiesOnly.DisableCookies = true
++	rawCookies, err := encodeAmneziaDeviceAttrs(3, "wt0", cfgCookiesOnly)
++	require.NoError(t, err)
++	attrsCookies := decodeAttrMap(t, rawCookies)
++	assert.NotContains(t, attrsCookies, uint16(awgDeviceARandomTrailers))
++	assert.Equal(t, []byte{1}, attrsCookies[awgDeviceADisableCookies])
++}
++
++func TestEncodeAmneziaConfigPeerKeepaliveByVersion(t *testing.T) {
++	priv, err := wgtypes.GeneratePrivateKey()
++	require.NoError(t, err)
++	pub := priv.PublicKey()
++	keepalive := 25 * time.Second
++
++	cfg := wgtypes.Config{
++		Peers: []wgtypes.PeerConfig{{
++			PublicKey:                   pub,
++			PersistentKeepaliveInterval: &keepalive,
++		}},
++	}
++
++	extractKeepaliveBytes := func(version uint8) []byte {
++		raw, err := encodeAmneziaConfigAttrs(version, "wt0", cfg)
++		require.NoError(t, err)
++		top := decodeAttrMap(t, raw)
++		peers := decodeAttrMap(t, top[awgDeviceAPeers])
++		peer0 := decodeAttrMap(t, peers[0])
++		return peer0[awgPeerAPersistentKeepaliveInt]
++	}
++
++	v1Bytes := extractKeepaliveBytes(1)
++	require.Len(t, v1Bytes, 2)
++	assert.Equal(t, uint16(25), binary.NativeEndian.Uint16(v1Bytes))
++
++	v2Bytes := extractKeepaliveBytes(2)
++	require.Len(t, v2Bytes, 2)
++	assert.Equal(t, uint16(25), binary.NativeEndian.Uint16(v2Bytes))
++
++	v3Bytes := extractKeepaliveBytes(3)
++	require.Len(t, v3Bytes, 4)
++	assert.Equal(t, uint32(25)<<16|uint32(25), binary.NativeEndian.Uint32(v3Bytes))
++}
++
++func TestParseAmneziaDeviceDecodingAndMultiMessageMerge(t *testing.T) {
++	priv, err := wgtypes.GeneratePrivateKey()
++	require.NoError(t, err)
++	pub := priv.PublicKey()
++	peerKey, err := wgtypes.GeneratePrivateKey()
++	require.NoError(t, err)
++	peerPub := peerKey.PublicKey()
++	handshake := time.Unix(1700000000, 123456000)
++
++	buildMsg := func(version uint8, includeMeta bool, cidr string) genetlink.Message {
++		ae := netlink.NewAttributeEncoder()
++		ae.String(awgDeviceAIfname, "wt0")
++		if includeMeta {
++			ae.Bytes(awgDeviceAPrivateKey, priv[:])
++			ae.Bytes(awgDeviceAPublicKey, pub[:])
++			ae.Uint16(awgDeviceAListenPort, 51820)
++			ae.Uint32(awgDeviceAFwmark, 0x1bd00)
++		}
++		ae.Nested(awgDeviceAPeers, func(nae *netlink.AttributeEncoder) error {
++			nae.Nested(0, func(pae *netlink.AttributeEncoder) error {
++				pae.Bytes(awgPeerAPublicKey, peerPub[:])
++				if includeMeta {
++					pae.Do(awgPeerAEndpoint, encodeAmneziaSockaddr(net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 51821}))
++					if version >= 3 {
++						pae.Uint32(awgPeerAPersistentKeepaliveInt, uint32(30)<<16|uint32(25))
++					} else {
++						pae.Uint16(awgPeerAPersistentKeepaliveInt, 25)
++					}
++					var ts [sizeofKernelTimespec]byte
++					binary.NativeEndian.PutUint64(ts[0:8], uint64(handshake.Unix()))
++					binary.NativeEndian.PutUint64(ts[8:16], uint64(handshake.Nanosecond()))
++					pae.Bytes(awgPeerALastHandshakeTime, ts[:])
++					pae.Uint64(awgPeerARxBytes, 12345)
++					pae.Uint64(awgPeerATxBytes, 67890)
++					pae.Uint32(awgPeerAProtocolVersion, 1)
++				}
++				_, ipNet, err := net.ParseCIDR(cidr)
++				require.NoError(t, err)
++				pae.Nested(awgPeerAAllowedIPs, encodeAmneziaAllowedIPs([]net.IPNet{*ipNet}))
++				return nil
++			})
++			return nil
++		})
++		b, err := ae.Encode()
++		require.NoError(t, err)
++		return genetlink.Message{Data: b}
++	}
++
++	for _, version := range []uint8{1, 2, 3} {
++		t.Run("v"+string('0'+version), func(t *testing.T) {
++			msgs := []genetlink.Message{
++				buildMsg(version, true, "100.64.0.2/32"),
++				buildMsg(version, false, "10.20.0.0/16"),
++			}
++
++			dev, err := parseAmneziaDevice(version, msgs)
++			require.NoError(t, err)
++			assert.Equal(t, "wt0", dev.Name)
++			assert.Equal(t, wgtypes.LinuxKernel, dev.Type)
++			assert.Equal(t, priv, dev.PrivateKey)
++			assert.Equal(t, pub, dev.PublicKey)
++			assert.Equal(t, 51820, dev.ListenPort)
++			assert.Equal(t, 0x1bd00, dev.FirewallMark)
++			require.Len(t, dev.Peers, 1)
++
++			p := dev.Peers[0]
++			assert.Equal(t, peerPub, p.PublicKey)
++			require.NotNil(t, p.Endpoint)
++			assert.Equal(t, "198.51.100.10:51821", p.Endpoint.String())
++			assert.Equal(t, 25*time.Second, p.PersistentKeepaliveInterval)
++			assert.Equal(t, handshake, p.LastHandshakeTime)
++			assert.Equal(t, int64(12345), p.ReceiveBytes)
++			assert.Equal(t, int64(67890), p.TransmitBytes)
++			assert.Equal(t, 1, p.ProtocolVersion)
++			require.Len(t, p.AllowedIPs, 2)
++			assert.Equal(t, "100.64.0.2/32", p.AllowedIPs[0].String())
++			assert.Equal(t, "10.20.0.0/16", p.AllowedIPs[1].String())
++		})
++	}
++}
++
++func TestParseAmneziaSockaddrIPv6AndKernelTimespec(t *testing.T) {
++	ep := net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 443}
++	raw, err := encodeAmneziaSockaddr(ep)()
++	require.NoError(t, err)
++	require.Len(t, raw, sizeofSockaddrInet6)
++	assert.Equal(t, uint16(unix.AF_INET6), binary.NativeEndian.Uint16(raw[0:2]))
++	assert.Equal(t, uint32(0), binary.NativeEndian.Uint32(raw[24:28]))
++
++	var parsed net.UDPAddr
++	require.NoError(t, parseAmneziaSockaddr(&parsed)(raw))
++	assert.Equal(t, ep.String(), parsed.String())
++
++	// Link-local IPv6 with numeric scope ID 1 (round-trips through interface name if present).
++	llNumeric := net.UDPAddr{IP: net.ParseIP("fe80::1"), Port: 51820, Zone: "1"}
++	rawLL, err := encodeAmneziaSockaddr(llNumeric)()
++	require.NoError(t, err)
++	require.Len(t, rawLL, sizeofSockaddrInet6)
++	assert.Equal(t, uint32(1), binary.NativeEndian.Uint32(rawLL[24:28]))
++
++	var parsedLL net.UDPAddr
++	require.NoError(t, parseAmneziaSockaddr(&parsedLL)(rawLL))
++	assert.Equal(t, net.ParseIP("fe80::1").To16(), parsedLL.IP.To16())
++	assert.Equal(t, 51820, parsedLL.Port)
++	if ifi, err := net.InterfaceByIndex(1); err == nil && ifi.Name != "" {
++		assert.Equal(t, ifi.Name, parsedLL.Zone)
++	} else {
++		assert.Equal(t, "1", parsedLL.Zone)
++	}
++	// Re-encoding the decoded endpoint preserves the exact sin6_scope_id.
++	rawLL2, err := encodeAmneziaSockaddr(parsedLL)()
++	require.NoError(t, err)
++	assert.Equal(t, rawLL, rawLL2)
++
++	// Unresolvable high numeric scope ID falls back to numeric zone string.
++	llFallback := net.UDPAddr{IP: net.ParseIP("fe80::1"), Port: 51820, Zone: "424242"}
++	rawFallback, err := encodeAmneziaSockaddr(llFallback)()
++	require.NoError(t, err)
++	assert.Equal(t, uint32(424242), binary.NativeEndian.Uint32(rawFallback[24:28]))
++	var parsedFallback net.UDPAddr
++	require.NoError(t, parseAmneziaSockaddr(&parsedFallback)(rawFallback))
++	assert.Equal(t, "[fe80::1%424242]:51820", parsedFallback.String())
++
++	// __kernel_timespec is always 16 bytes; malformed 8-byte timestamps must be rejected.
++	var ts8 [8]byte
++	binary.NativeEndian.PutUint32(ts8[0:4], 1700000001)
++	binary.NativeEndian.PutUint32(ts8[4:8], 500)
++	var parsedTime time.Time
++	assert.Error(t, parseAmneziaTimespec(&parsedTime)(ts8[:]))
++
++	var ts16 [sizeofKernelTimespec]byte
++	binary.NativeEndian.PutUint64(ts16[0:8], 1700000001)
++	binary.NativeEndian.PutUint64(ts16[8:16], 500)
++	require.NoError(t, parseAmneziaTimespec(&parsedTime)(ts16[:]))
++	assert.Equal(t, time.Unix(1700000001, 500), parsedTime)
++}
++
++func TestAmneziaKernelClientDeviceRetriesDumpInterrupted(t *testing.T) {
++	const familyID = uint16(42)
++
++	buildDevicePayload := func(name string, port uint16) []byte {
++		ae := netlink.NewAttributeEncoder()
++		ae.String(awgDeviceAIfname, name)
++		ae.Uint16(awgDeviceAListenPort, port)
++		attrs, err := ae.Encode()
++		require.NoError(t, err)
++
++		gm := genetlink.Message{
++			Header: genetlink.Header{Command: awgCmdGetDevice, Version: 3},
++			Data:   attrs,
++		}
++		b, err := gm.MarshalBinary()
++		require.NoError(t, err)
++		return b
++	}
++
++	t.Run("succeeds after transient NLM_F_DUMP_INTR", func(t *testing.T) {
++		var attempts int
++		nlConn := nltest.Dial(func(reqs []netlink.Message) ([]netlink.Message, error) {
++			attempts++
++			req := reqs[0]
++			flags := netlink.Multi
++			if attempts < 3 {
++				flags |= netlink.DumpInterrupted
++			}
++			return []netlink.Message{
++				{
++					Header: netlink.Header{
++						Type:     netlink.HeaderType(familyID),
++						Flags:    flags,
++						Sequence: req.Header.Sequence,
++						PID:      req.Header.PID,
++					},
++					Data: buildDevicePayload("wt0", 51820),
++				},
++				{
++					Header: netlink.Header{
++						Type:     netlink.Done,
++						Flags:    flags,
++						Sequence: req.Header.Sequence,
++						PID:      req.Header.PID,
++					},
++				},
++			}, nil
++		})
++		defer func() { _ = nlConn.Close() }()
++
++		client := &amneziaKernelClient{
++			c:      genetlink.NewConn(nlConn),
++			family: genetlink.Family{ID: familyID, Version: 3, Name: amneziaGenlName},
++		}
++
++		dev, err := client.Device("wt0")
++		require.NoError(t, err)
++		assert.Equal(t, 3, attempts)
++		assert.Equal(t, "wt0", dev.Name)
++		assert.Equal(t, 51820, dev.ListenPort)
++	})
++
++	t.Run("fails after max retries on persistent NLM_F_DUMP_INTR", func(t *testing.T) {
++		var attempts int
++		nlConn := nltest.Dial(func(reqs []netlink.Message) ([]netlink.Message, error) {
++			attempts++
++			req := reqs[0]
++			flags := netlink.Multi | netlink.DumpInterrupted
++			return []netlink.Message{
++				{
++					Header: netlink.Header{
++						Type:     netlink.HeaderType(familyID),
++						Flags:    flags,
++						Sequence: req.Header.Sequence,
++						PID:      req.Header.PID,
++					},
++					Data: buildDevicePayload("wt0", 51820),
++				},
++				{
++					Header: netlink.Header{
++						Type:     netlink.Done,
++						Flags:    flags,
++						Sequence: req.Header.Sequence,
++						PID:      req.Header.PID,
++					},
++				},
++			}, nil
++		})
++		defer func() { _ = nlConn.Close() }()
++
++		client := &amneziaKernelClient{
++			c:      genetlink.NewConn(nlConn),
++			family: genetlink.Family{ID: familyID, Version: 3, Name: amneziaGenlName},
++		}
++
++		_, err := client.Device("wt0")
++		assert.ErrorIs(t, err, errAmneziaDumpInterrupted)
++		assert.Equal(t, maxAmneziaDumpAttempts, attempts)
++	})
++}
++
++func TestAmneziaKernelClientPreservesExtendedAckOpError(t *testing.T) {
++	const familyID = uint16(42)
++
++	makeExtAckError := func(errno unix.Errno, extMsg string, req netlink.Message) netlink.Message {
++		origHdr, err := req.MarshalBinary()
++		require.NoError(t, err)
++
++		ae := netlink.NewAttributeEncoder()
++		ae.String(1, extMsg) // unix.NLMSGERR_ATTR_MSG
++		tlvs, err := ae.Encode()
++		require.NoError(t, err)
++
++		data := make([]byte, 0, 4+len(origHdr)+len(tlvs))
++		data = append(data, nlenc.Int32Bytes(-1*int32(errno))...)
++		data = append(data, origHdr...)
++		data = append(data, tlvs...)
++
++		return netlink.Message{
++			Header: netlink.Header{
++				Type:     netlink.Error,
++				Flags:    netlink.AcknowledgeTLVs,
++				Sequence: req.Header.Sequence,
++				PID:      req.Header.PID,
++			},
++			Data: data,
++		}
++	}
++
++	t.Run("EINVAL preserves OpError and extended ACK message", func(t *testing.T) {
++		nlConn := nltest.Dial(func(reqs []netlink.Message) ([]netlink.Message, error) {
++			return []netlink.Message{makeExtAckError(unix.EINVAL, "invalid H1 range", reqs[0])}, nil
++		})
++		defer func() { _ = nlConn.Close() }()
++
++		client := &amneziaKernelClient{
++			c:      genetlink.NewConn(nlConn),
++			family: genetlink.Family{ID: familyID, Version: 3, Name: amneziaGenlName},
++		}
++
++		err := client.ConfigureAmnezia("wt0", amneziawg.AmneziaConfig{S1: 10})
++		require.Error(t, err)
++		assert.ErrorIs(t, err, unix.EINVAL)
++
++		var oerr *netlink.OpError
++		require.ErrorAs(t, err, &oerr)
++		assert.Equal(t, "invalid H1 range", oerr.Message)
++		assert.Contains(t, err.Error(), "invalid H1 range")
++	})
++
++	t.Run("ENODEV matches os.ErrNotExist while preserving OpError", func(t *testing.T) {
++		nlConn := nltest.Dial(func(reqs []netlink.Message) ([]netlink.Message, error) {
++			return []netlink.Message{makeExtAckError(unix.ENODEV, "no such amneziawg device", reqs[0])}, nil
++		})
++		defer func() { _ = nlConn.Close() }()
++
++		client := &amneziaKernelClient{
++			c:      genetlink.NewConn(nlConn),
++			family: genetlink.Family{ID: familyID, Version: 3, Name: amneziaGenlName},
++		}
++
++		_, err := client.Device("wt0")
++		require.Error(t, err)
++		assert.ErrorIs(t, err, os.ErrNotExist)
++		assert.ErrorIs(t, err, unix.ENODEV)
++
++		var oerr *netlink.OpError
++		require.ErrorAs(t, err, &oerr)
++		assert.Equal(t, "no such amneziawg device", oerr.Message)
++	})
++}
++
++type fakeAmneziaWGClient struct {
++	fakeWGClient
++	amneziaCalls int
++	amneziaErr   error
++	lastConf     AmneziaConfig
++	callOrder    []string
++}
++
++func (f *fakeAmneziaWGClient) ConfigureDevice(name string, cfg wgtypes.Config) error {
++	f.callOrder = append(f.callOrder, "device")
++	return f.fakeWGClient.ConfigureDevice(name, cfg)
++}
++
++func (f *fakeAmneziaWGClient) ConfigureAmnezia(_ string, conf AmneziaConfig) error {
++	f.callOrder = append(f.callOrder, "amnezia")
++	f.amneziaCalls++
++	f.lastConf = conf
++	return f.amneziaErr
++}
++
++func TestKernelConfigurer_ConfigureInterfaceAppliesAmneziaConfig(t *testing.T) {
++	priv, err := wgtypes.GeneratePrivateKey()
++	require.NoError(t, err)
++
++	client := &fakeAmneziaWGClient{}
++	awgCfg := amneziawg.AmneziaConfig{Jc: 3, Jmin: 50, Jmax: 100, S1: 15, S2: 25}
++	cfg := newKernelConfigurerWithAmnezia("wt0", awgCfg, func() (wgClient, error) {
++		return client, nil
++	})
++
++	require.NoError(t, cfg.ConfigureInterface(priv.String(), 51820))
++	assert.Equal(t, 1, client.calls)
++	assert.Equal(t, 1, client.amneziaCalls)
++	assert.Equal(t, awgCfg, client.lastConf)
++	assert.Equal(t, []string{"amnezia", "device"}, client.callOrder, "AmneziaWG attrs must be applied before ListenPort/ReplacePeers")
++
++	// When ConfigureAmnezia fails, ConfigureDevice must not be called.
++	failingClient := &fakeAmneziaWGClient{amneziaErr: unix.EINVAL}
++	failingCfg := newKernelConfigurerWithAmnezia("wt0", awgCfg, func() (wgClient, error) {
++		return failingClient, nil
++	})
++	err = failingCfg.ConfigureInterface(priv.String(), 51820)
++	require.ErrorIs(t, err, unix.EINVAL)
++	assert.Equal(t, 1, failingClient.amneziaCalls)
++	assert.Equal(t, 0, failingClient.calls)
++}
+diff --git a/client/iface/configurer/amnezia_kernel_other.go b/client/iface/configurer/amnezia_kernel_other.go
+new file mode 100644
+index 000000000..cecd027bf
+--- /dev/null
++++ b/client/iface/configurer/amnezia_kernel_other.go
+@@ -0,0 +1,8 @@
++//go:build !linux || android
++
++package configurer
++
++// AmneziaKernelSupportsConfig reports whether the kernel AmneziaWG module supports conf.
++func AmneziaKernelSupportsConfig(AmneziaConfig) bool {
++	return false
++}
+diff --git a/client/iface/configurer/kernel_unix.go b/client/iface/configurer/kernel_unix.go
+index f115da1d6..b7c474ca9 100644
+--- a/client/iface/configurer/kernel_unix.go
++++ b/client/iface/configurer/kernel_unix.go
+@@ -26,11 +26,16 @@ type wgClient interface {
+ 	Close() error
+ }
+ 
++type amneziaWGClient interface {
++	ConfigureAmnezia(name string, conf AmneziaConfig) error
++}
++
+ type KernelConfigurer struct {
+-	deviceName  string
+-	statsCache  *statsCache
+-	allowedIPs  *allowedIPStore
+-	newWgctrlFn func() (wgClient, error)
++	deviceName    string
++	amneziaConfig AmneziaConfig
++	statsCache    *statsCache
++	allowedIPs    *allowedIPStore
++	newWgctrlFn   func() (wgClient, error)
+ 
+ 	clientMu sync.Mutex
+ 	client   wgClient
+@@ -46,10 +51,15 @@ func NewKernelConfigurer(deviceName string) *KernelConfigurer {
+ }
+ 
+ func newKernelConfigurer(deviceName string, newWgctrlFn func() (wgClient, error)) *KernelConfigurer {
++	return newKernelConfigurerWithAmnezia(deviceName, nil, newWgctrlFn)
++}
++
++func newKernelConfigurerWithAmnezia(deviceName string, amneziaConfig AmneziaConfig, newWgctrlFn func() (wgClient, error)) *KernelConfigurer {
+ 	c := &KernelConfigurer{
+-		deviceName:  deviceName,
+-		allowedIPs:  newAllowedIPStore(),
+-		newWgctrlFn: newWgctrlFn,
++		deviceName:    deviceName,
++		amneziaConfig: amneziaConfig,
++		allowedIPs:    newAllowedIPStore(),
++		newWgctrlFn:   newWgctrlFn,
+ 	}
+ 	c.statsCache = newStatsCache(statsCacheTTL, c.fetchStats)
+ 	return c
+@@ -63,6 +73,12 @@ func (c *KernelConfigurer) ConfigureInterface(privateKey string, port int) error
+ 	if err != nil {
+ 		return err
+ 	}
++	if c.amneziaConfig != nil && !c.amneziaConfig.IsEmpty() {
++		if err := c.configureAmnezia(c.amneziaConfig); err != nil {
++			return fmt.Errorf(`received error "%w" while configuring amneziawg interface %s`, err, c.deviceName)
++		}
++	}
++
+ 	fwmark := getFwmark()
+ 	config := wgtypes.Config{
+ 		PrivateKey:   &key,
+@@ -306,6 +322,25 @@ func (c *KernelConfigurer) configure(config wgtypes.Config) error {
+ 	return nil
+ }
+ 
++func (c *KernelConfigurer) configureAmnezia(conf AmneziaConfig) error {
++	c.clientMu.Lock()
++	defer c.clientMu.Unlock()
++
++	client, err := c.clientLocked()
++	if err != nil {
++		return err
++	}
++	awgClient, ok := client.(amneziaWGClient)
++	if !ok {
++		return fmt.Errorf("wireguard client does not support AmneziaWG configuration")
++	}
++	if err := awgClient.ConfigureAmnezia(c.deviceName, conf); err != nil {
++		c.discardLocked()
++		return err
++	}
++	return nil
++}
++
+ func (c *KernelConfigurer) device() (*wgtypes.Device, error) {
+ 	c.clientMu.Lock()
+ 	defer c.clientMu.Unlock()
+diff --git a/client/iface/device/device_kernel_unix.go b/client/iface/device/device_kernel_unix.go
+index 240154f81..0af955342 100644
+--- a/client/iface/device/device_kernel_unix.go
++++ b/client/iface/device/device_kernel_unix.go
+@@ -19,14 +19,15 @@ import (
+ )
+ 
+ type TunKernelDevice struct {
+-	name         string
+-	address      wgaddr.Address
+-	wgPort       int
+-	key          string
+-	mtu          uint16
+-	ctx          context.Context
+-	ctxCancel    context.CancelFunc
+-	transportNet transport.Net
++	name          string
++	address       wgaddr.Address
++	wgPort        int
++	key           string
++	mtu           uint16
++	ctx           context.Context
++	ctxCancel     context.CancelFunc
++	transportNet  transport.Net
++	amneziaConfig configurer.AmneziaConfig
+ 
+ 	link       *wgLink
+ 	udpMuxConn net.PacketConn
+@@ -35,21 +36,37 @@ type TunKernelDevice struct {
+ }
+ 
+ func NewKernelDevice(name string, address wgaddr.Address, wgPort int, key string, mtu uint16, transportNet transport.Net) *TunKernelDevice {
++	return newKernelDevice(name, address, wgPort, key, mtu, transportNet, nil)
++}
++
++func NewAmneziaKernelDevice(name string, address wgaddr.Address, wgPort int, key string, mtu uint16, transportNet transport.Net, amneziaConfig configurer.AmneziaConfig) *TunKernelDevice {
++	return newKernelDevice(name, address, wgPort, key, mtu, transportNet, amneziaConfig)
++}
++
++func newKernelDevice(name string, address wgaddr.Address, wgPort int, key string, mtu uint16, transportNet transport.Net, amneziaConfig configurer.AmneziaConfig) *TunKernelDevice {
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	return &TunKernelDevice{
+-		ctx:          ctx,
+-		ctxCancel:    cancel,
+-		name:         name,
+-		address:      address,
+-		wgPort:       wgPort,
+-		key:          key,
+-		mtu:          mtu,
+-		transportNet: transportNet,
++		ctx:           ctx,
++		ctxCancel:     cancel,
++		name:          name,
++		address:       address,
++		wgPort:        wgPort,
++		key:           key,
++		mtu:           mtu,
++		transportNet:  transportNet,
++		amneziaConfig: amneziaConfig,
+ 	}
+ }
+ 
+ func (t *TunKernelDevice) Create() (WGConfigurer, error) {
+-	link := newWGLink(t.name)
++	useAmnezia := t.amneziaConfig != nil && !t.amneziaConfig.IsEmpty()
++
++	var link *wgLink
++	if useAmnezia {
++		link = newWGLinkWithType(t.name, "amneziawg")
++	} else {
++		link = newWGLink(t.name)
++	}
+ 
+ 	if err := link.recreate(); err != nil {
+ 		return nil, fmt.Errorf("recreate: %w", err)
+@@ -57,7 +74,15 @@ func (t *TunKernelDevice) Create() (WGConfigurer, error) {
+ 
+ 	t.link = link
+ 
++	cleanupLink := func() {
++		if err := link.Close(); err != nil {
++			log.Debugf("failed to remove kernel link %s after create error: %v", t.name, err)
++		}
++		t.link = nil
++	}
++
+ 	if err := t.assignAddr(); err != nil {
++		cleanupLink()
+ 		return nil, fmt.Errorf("assign addr: %w", err)
+ 	}
+ 
+@@ -65,14 +90,21 @@ func (t *TunKernelDevice) Create() (WGConfigurer, error) {
+ 	log.Debugf("setting MTU: %d interface: %s", t.mtu, t.name)
+ 
+ 	if err := link.setMTU(int(t.mtu)); err != nil {
++		cleanupLink()
+ 		return nil, fmt.Errorf("set mtu: %w", err)
+ 	}
+ 
+-	cfg := configurer.NewKernelConfigurer(t.name)
++	var cfg *configurer.KernelConfigurer
++	if useAmnezia {
++		cfg = configurer.NewAmneziaKernelConfigurer(t.name, t.amneziaConfig)
++	} else {
++		cfg = configurer.NewKernelConfigurer(t.name)
++	}
+ 
+ 	if err := cfg.ConfigureInterface(t.key, t.wgPort); err != nil {
+ 		cfg.Close()
+-		return nil, fmt.Errorf("error configuring interface: %s", err)
++		cleanupLink()
++		return nil, fmt.Errorf("error configuring interface: %w", err)
+ 	}
+ 
+ 	if t.configurer != nil {
+diff --git a/client/iface/device/kernel_module_linux.go b/client/iface/device/kernel_module_linux.go
+index 8a61e1ef1..479af0b57 100644
+--- a/client/iface/device/kernel_module_linux.go
++++ b/client/iface/device/kernel_module_linux.go
+@@ -85,15 +85,12 @@ func ModuleTunIsLoaded() bool {
+ 
+ // WireGuardModuleIsLoaded check if we can load WireGuard mod (linux only)
+ func WireGuardModuleIsLoaded() bool {
+-	// awg: the kernel path is not supported
+-	return false
+-
+ 	if os.Getenv(envDisableWireGuardKernel) == "true" {
+ 		log.Debugf("WireGuard kernel module disabled because the %s env is set to true", envDisableWireGuardKernel)
+ 		return false
+ 	}
+ 
+-	if canCreateFakeWireGuardInterface() {
++	if canCreateFakeLinkOfType("wireguard") {
+ 		return true
+ 	}
+ 
+@@ -106,17 +103,37 @@ func WireGuardModuleIsLoaded() bool {
+ 	return loaded
+ }
+ 
+-func canCreateFakeWireGuardInterface() bool {
+-	link := newWGLink("mustnotexist")
++// AmneziaWGModuleIsLoaded reports whether the Linux amneziawg kernel module is available.
++func AmneziaWGModuleIsLoaded() bool {
++	if os.Getenv(envDisableWireGuardKernel) == "true" {
++		log.Debugf("AmneziaWG kernel module disabled because the %s env is set to true", envDisableWireGuardKernel)
++		return false
++	}
++
++	if canCreateFakeLinkOfType("amneziawg") {
++		return true
++	}
++
++	loaded, err := tryToLoadModule("amneziawg")
++	if err != nil {
++		log.Debugf("amneziawg kernel module not available: %v", err)
++		return false
++	}
++
++	return loaded
++}
++
++func canCreateFakeLinkOfType(linkType string) bool {
++	link := newWGLinkWithType("mustnotexist", linkType)
+ 
+ 	// We willingly try to create a device with an invalid
+ 	// MTU here as the validation of the MTU will be performed after
+ 	// the validation of the link kind and hence allows us to check
+-	// for the existence of the wireguard module without actually
++	// for the existence of the kernel module without actually
+ 	// creating a link.
+ 	//
+ 	// As a side-effect, this will also let the kernel lazy-load
+-	// the wireguard module.
++	// the module.
+ 	link.attrs.MTU = math.MaxInt
+ 
+ 	err := netlink.LinkAdd(link)
+diff --git a/client/iface/device/kernel_module_nonlinux.go b/client/iface/device/kernel_module_nonlinux.go
+index 58d97080b..3bdebf6de 100644
+--- a/client/iface/device/kernel_module_nonlinux.go
++++ b/client/iface/device/kernel_module_nonlinux.go
+@@ -7,6 +7,11 @@ func WireGuardModuleIsLoaded() bool {
+ 	return false
+ }
+ 
++// AmneziaWGModuleIsLoaded reports whether the kernel AmneziaWG module is available.
++func AmneziaWGModuleIsLoaded() bool {
++	return false
++}
++
+ // ModuleTunIsLoaded reports whether the tun device is available.
+ func ModuleTunIsLoaded() bool {
+ 	return true
+diff --git a/client/iface/device/wg_link_freebsd.go b/client/iface/device/wg_link_freebsd.go
+index 87df89183..c150a856a 100644
+--- a/client/iface/device/wg_link_freebsd.go
++++ b/client/iface/device/wg_link_freebsd.go
+@@ -24,6 +24,10 @@ func newWGLink(name string) *wgLink {
+ 	}
+ }
+ 
++func newWGLinkWithType(name, _ string) *wgLink {
++	return newWGLink(name)
++}
++
+ // Type returns the interface type
+ func (l *wgLink) Type() string {
+ 	return "wireguard"
+diff --git a/client/iface/device/wg_link_linux.go b/client/iface/device/wg_link_linux.go
+index 6a02cb356..894156fc0 100644
+--- a/client/iface/device/wg_link_linux.go
++++ b/client/iface/device/wg_link_linux.go
+@@ -15,15 +15,21 @@ import (
+ )
+ 
+ type wgLink struct {
+-	attrs *netlink.LinkAttrs
++	attrs    *netlink.LinkAttrs
++	linkType string
+ }
+ 
+ func newWGLink(name string) *wgLink {
++	return newWGLinkWithType(name, "wireguard")
++}
++
++func newWGLinkWithType(name, linkType string) *wgLink {
+ 	attrs := netlink.NewLinkAttrs()
+ 	attrs.Name = name
+ 
+ 	return &wgLink{
+-		attrs: &attrs,
++		attrs:    &attrs,
++		linkType: linkType,
+ 	}
+ }
+ 
+@@ -34,7 +40,10 @@ func (l *wgLink) Attrs() *netlink.LinkAttrs {
+ 
+ // Type returns the interface type
+ func (l *wgLink) Type() string {
+-	return "wireguard"
++	if l.linkType == "" {
++		return "wireguard"
++	}
++	return l.linkType
+ }
+ 
+ // Close deletes the link interface
+diff --git a/client/iface/iface.go b/client/iface/iface.go
+index 1db09ef7c..4869095e6 100644
+--- a/client/iface/iface.go
++++ b/client/iface/iface.go
+@@ -75,6 +75,7 @@ type WGIface struct {
+ 	configurer     device.WGConfigurer
+ 	filter         device.PacketFilter
+ 	wgProxyFactory wgProxyFactory
++	kernelFallback func() (WGTunDevice, wgProxyFactory, error)
+ }
+ 
+ func (w *WGIface) GetProxy() wgproxy.Proxy {
+diff --git a/client/iface/iface_create.go b/client/iface/iface_create.go
+index 13ae9393c..5125a352c 100644
+--- a/client/iface/iface_create.go
++++ b/client/iface/iface_create.go
+@@ -2,7 +2,11 @@
+ 
+ package iface
+ 
+-import "fmt"
++import (
++	"fmt"
++
++	log "github.com/sirupsen/logrus"
++)
+ 
+ // Create creates a new Wireguard interface, sets a given IP and brings it up.
+ // Will reuse an existing one.
+@@ -12,6 +16,32 @@ func (w *WGIface) Create() error {
+ 	defer w.mu.Unlock()
+ 
+ 	cfgr, err := w.tun.Create()
++	if err != nil && w.kernelFallback != nil {
++		fallback := w.kernelFallback
++		w.kernelFallback = nil
++
++		log.Warnf("kernel amneziawg setup failed (%v), falling back to userspace amneziawg-go", err)
++
++		fallbackTun, fallbackProxy, fbErr := fallback()
++		if fbErr != nil {
++			return fmt.Errorf("kernel amneziawg setup failed (%w); userspace fallback failed: %v", err, fbErr)
++		}
++
++		if w.wgProxyFactory != nil {
++			if freeErr := w.wgProxyFactory.Free(); freeErr != nil {
++				log.Warnf("failed to free kernel wg proxy before userspace fallback: %v", freeErr)
++			}
++		}
++		if closeErr := w.tun.Close(); closeErr != nil {
++			log.Debugf("failed to close kernel tun before userspace fallback: %v", closeErr)
++		}
++
++		w.tun = fallbackTun
++		w.userspaceBind = true
++		w.wgProxyFactory = fallbackProxy
++
++		cfgr, err = w.tun.Create()
++	}
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/client/iface/iface_new_linux.go b/client/iface/iface_new_linux.go
+index 68083309d..15db3135a 100644
+--- a/client/iface/iface_new_linux.go
++++ b/client/iface/iface_new_linux.go
+@@ -4,13 +4,20 @@ package iface
+ 
+ import (
+ 	"errors"
++	"math"
++
++	log "github.com/sirupsen/logrus"
+ 
+ 	"github.com/netbirdio/netbird/client/iface/bind"
++	"github.com/netbirdio/netbird/client/iface/bufsize"
++	"github.com/netbirdio/netbird/client/iface/configurer"
+ 	"github.com/netbirdio/netbird/client/iface/device"
+ 	"github.com/netbirdio/netbird/client/iface/netstack"
+ 	"github.com/netbirdio/netbird/client/iface/wgproxy"
+ )
+ 
++const maxKernelProxyMTU = math.MaxUint16 - bufsize.WGBufferOverhead
++
+ // NewWGIFace Creates a new WireGuard interface instance
+ func NewWGIFace(opts WGIFaceOpts) (*WGIface, error) {
+ 	if netstack.IsEnabled() {
+@@ -22,21 +29,83 @@ func NewWGIFace(opts WGIFaceOpts) (*WGIface, error) {
+ 		}, nil
+ 	}
+ 
+-	if device.WireGuardModuleIsLoaded() {
+-		return &WGIface{
+-			tun:            device.NewKernelDevice(opts.IFaceName, opts.Address, opts.WGPort, opts.WGPrivKey, opts.MTU, opts.TransportNet),
+-			wgProxyFactory: wgproxy.NewKernelFactory(opts.WGPort, opts.MTU),
+-		}, nil
++	if opts.AmneziaConfig.IsEmpty() {
++		if device.WireGuardModuleIsLoaded() {
++			return &WGIface{
++				tun:            device.NewKernelDevice(opts.IFaceName, opts.Address, opts.WGPort, opts.WGPrivKey, opts.MTU, opts.TransportNet),
++				wgProxyFactory: wgproxy.NewKernelFactory(opts.WGPort, opts.MTU),
++			}, nil
++		}
++	} else if device.AmneziaWGModuleIsLoaded() {
++		if configurer.AmneziaKernelSupportsConfig(opts.AmneziaConfig) {
++			proxyMTU := amneziaKernelProxyMTU(opts.MTU, opts.AmneziaConfig)
++			log.Infof("using Linux amneziawg kernel module for interface %s", opts.IFaceName)
++			return &WGIface{
++				tun:            device.NewAmneziaKernelDevice(opts.IFaceName, opts.Address, opts.WGPort, opts.WGPrivKey, opts.MTU, opts.TransportNet, opts.AmneziaConfig),
++				wgProxyFactory: wgproxy.NewKernelFactory(opts.WGPort, proxyMTU),
++				kernelFallback: func() (WGTunDevice, wgProxyFactory, error) {
++					return newLinuxUserspaceDevice(opts)
++				},
++			}, nil
++		}
++		log.Infof("amneziawg kernel module does not support all configured parameters, falling back to userspace amneziawg-go")
++	} else {
++		log.Infof("amneziawg kernel module is not loaded, falling back to userspace amneziawg-go")
+ 	}
+ 
+-	if device.ModuleTunIsLoaded() {
+-		iceBind := bind.NewICEBind(opts.TransportNet, opts.Address, opts.MTU)
+-		return &WGIface{
+-			tun:            device.NewTunDevice(opts.IFaceName, opts.Address, opts.WGPort, opts.WGPrivKey, opts.MTU, iceBind, opts.AmneziaConfig),
+-			userspaceBind:  true,
+-			wgProxyFactory: wgproxy.NewUSPFactory(iceBind, opts.MTU),
+-		}, nil
++	tun, proxyFactory, err := newLinuxUserspaceDevice(opts)
++	if err != nil {
++		return nil, err
+ 	}
++	return &WGIface{
++		tun:            tun,
++		userspaceBind:  true,
++		wgProxyFactory: proxyFactory,
++	}, nil
++}
+ 
+-	return nil, errors.New("tun module not available")
++func newLinuxUserspaceDevice(opts WGIFaceOpts) (WGTunDevice, wgProxyFactory, error) {
++	if !device.ModuleTunIsLoaded() {
++		return nil, nil, errors.New("tun module not available")
++	}
++	iceBind := bind.NewICEBind(opts.TransportNet, opts.Address, opts.MTU)
++	return device.NewTunDevice(opts.IFaceName, opts.Address, opts.WGPort, opts.WGPrivKey, opts.MTU, iceBind, opts.AmneziaConfig),
++		wgproxy.NewUSPFactory(iceBind, opts.MTU),
++		nil
++}
++
++// amneziaKernelProxyMTU computes the MTU value passed to wgproxy.NewKernelFactory
++// so kernel relay proxy read buffers (mtu + bufsize.WGBufferOverhead) accommodate
++// AmneziaWG packet overhead without truncating datagrams or overflowing uint16.
++func amneziaKernelProxyMTU(mtu uint16, conf configurer.AmneziaConfig) uint16 {
++	if conf == nil || conf.IsEmpty() {
++		return min(mtu, maxKernelProxyMTU)
++	}
++	if conf.GetRandomTrailers() {
++		return maxKernelProxyMTU
++	}
++
++	cpaLo, cpaHi := conf.GetContentPaddingAddition()
++	cpaMax := max(cpaLo, cpaHi)
++
++	needed := uint64(mtu) + uint64(conf.GetS4()) + uint64(cpaMax)
++	if s1 := conf.GetS1(); s1 > 0 && uint64(s1) > needed {
++		needed = uint64(s1)
++	}
++	if s2 := conf.GetS2(); s2 > 0 && uint64(s2) > needed {
++		needed = uint64(s2)
++	}
++	if s3 := conf.GetS3(); uint64(s3) > needed {
++		needed = uint64(s3)
++	}
++	if conf.GetJc() > 0 {
++		if jmax := conf.GetJmax(); jmax > 0 && uint64(jmax) > needed {
++			needed = uint64(jmax)
++		}
++	}
++
++	if needed > maxKernelProxyMTU {
++		return maxKernelProxyMTU
++	}
++	return uint16(needed)
+ }
+diff --git a/client/iface/iface_new_linux_test.go b/client/iface/iface_new_linux_test.go
+new file mode 100644
+index 000000000..2e99de020
+--- /dev/null
++++ b/client/iface/iface_new_linux_test.go
+@@ -0,0 +1,194 @@
++//go:build linux && !android
++
++package iface
++
++import (
++	"errors"
++	"math"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"github.com/netbirdio/netbird/client/iface/bufsize"
++	"github.com/netbirdio/netbird/client/iface/device"
++	"github.com/netbirdio/netbird/client/iface/wgproxy"
++	"github.com/netbirdio/netbird/client/internal/amneziawg"
++)
++
++func TestAmneziaKernelProxyMTU(t *testing.T) {
++	tests := []struct {
++		name string
++		mtu  uint16
++		cfg  amneziawg.AmneziaConfig
++		want uint16
++	}{
++		{
++			name: "empty config keeps MTU",
++			mtu:  1280,
++			cfg:  amneziawg.AmneziaConfig{},
++			want: 1280,
++		},
++		{
++			name: "AWG 1.5 with moderate handshake padding keeps MTU",
++			mtu:  1280,
++			cfg: amneziawg.AmneziaConfig{
++				Jc:   4,
++				Jmin: 50,
++				Jmax: 1000,
++				S1:   30,
++				S2:   40,
++			},
++			want: 1280,
++		},
++		{
++			name: "adds S4 and ContentPaddingAdditionMax",
++			mtu:  1280,
++			cfg: amneziawg.AmneziaConfig{
++				S4:                        64,
++				ContentPaddingAdditionMin: 16,
++				ContentPaddingAdditionMax: 128,
++			},
++			want: 1280 + 64 + 128,
++		},
++		{
++			name: "scalar ContentPaddingAddition uses min when max is zero",
++			mtu:  1280,
++			cfg: amneziawg.AmneziaConfig{
++				S4:                        32,
++				ContentPaddingAdditionMin: 48,
++			},
++			want: 1280 + 32 + 48,
++		},
++		{
++			name: "large Jmax expands proxy MTU",
++			mtu:  1280,
++			cfg: amneziawg.AmneziaConfig{
++				Jc:   2,
++				Jmax: 2048,
++			},
++			want: 2048,
++		},
++		{
++			name: "large S1 expands proxy MTU",
++			mtu:  1280,
++			cfg: amneziawg.AmneziaConfig{
++				S1: 1800,
++			},
++			want: 1800,
++		},
++		{
++			name: "RandomTrailers caps cleanly at maxKernelProxyMTU",
++			mtu:  1280,
++			cfg: amneziawg.AmneziaConfig{
++				RandomTrailers: true,
++			},
++			want: maxKernelProxyMTU,
++		},
++		{
++			name: "overflowing padding caps without uint16 wraparound",
++			mtu:  8192,
++			cfg: amneziawg.AmneziaConfig{
++				S4:                        60000,
++				ContentPaddingAdditionMax: 60000,
++			},
++			want: maxKernelProxyMTU,
++		},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			got := amneziaKernelProxyMTU(tc.mtu, tc.cfg)
++			assert.Equal(t, tc.want, got)
++			// Verify proxy's uint16(got + bufsize.WGBufferOverhead) never wraps around.
++			bufLen := uint16(got + bufsize.WGBufferOverhead)
++			assert.GreaterOrEqual(t, uint32(bufLen), uint32(got))
++			assert.LessOrEqual(t, uint32(got)+bufsize.WGBufferOverhead, uint32(math.MaxUint16))
++		})
++	}
++}
++
++type stubCreateTunDevice struct {
++	fakeTunDevice
++	createErr   error
++	createCalls int
++	closeCalls  int
++	cfgr        device.WGConfigurer
++}
++
++func (s *stubCreateTunDevice) Create() (device.WGConfigurer, error) {
++	s.createCalls++
++	return s.cfgr, s.createErr
++}
++
++func (s *stubCreateTunDevice) Close() error {
++	s.closeCalls++
++	return nil
++}
++
++type stubProxyFactory struct {
++	freeCalls int
++}
++
++func (s *stubProxyFactory) GetProxy() wgproxy.Proxy { return nil }
++func (s *stubProxyFactory) Free() error {
++	s.freeCalls++
++	return nil
++}
++
++func TestWGIface_CreateFallsBackFromKernelToUserspaceOnce(t *testing.T) {
++	kernelErr := errors.New("kernel amneziawg rejected config")
++	kernelTun := &stubCreateTunDevice{createErr: kernelErr}
++	kernelProxy := &stubProxyFactory{}
++
++	uspTun := &stubCreateTunDevice{}
++	uspProxy := &stubProxyFactory{}
++
++	fallbackCalls := 0
++	w := &WGIface{
++		tun:            kernelTun,
++		userspaceBind:  false,
++		wgProxyFactory: kernelProxy,
++		kernelFallback: func() (WGTunDevice, wgProxyFactory, error) {
++			fallbackCalls++
++			return uspTun, uspProxy, nil
++		},
++	}
++
++	require.NoError(t, w.Create())
++	assert.Equal(t, 1, kernelTun.createCalls)
++	assert.Equal(t, 1, kernelTun.closeCalls)
++	assert.Equal(t, 1, kernelProxy.freeCalls, "kernel proxy factory must be freed before fallback swap")
++	assert.Equal(t, 1, fallbackCalls)
++	assert.Equal(t, 1, uspTun.createCalls)
++	assert.True(t, w.IsUserspaceBind())
++	assert.Equal(t, uspTun, w.tun)
++	assert.Equal(t, uspProxy, w.wgProxyFactory)
++	assert.Nil(t, w.kernelFallback, "fallback must only be attempted once")
++}
++
++func TestWGIface_CreateFallbackFailureDoesNotLoop(t *testing.T) {
++	kernelTun := &stubCreateTunDevice{createErr: errors.New("kernel fail")}
++	kernelProxy := &stubProxyFactory{}
++
++	uspErr := errors.New("userspace tun fail")
++	uspTun := &stubCreateTunDevice{createErr: uspErr}
++	uspProxy := &stubProxyFactory{}
++
++	fallbackCalls := 0
++	w := &WGIface{
++		tun:            kernelTun,
++		userspaceBind:  false,
++		wgProxyFactory: kernelProxy,
++		kernelFallback: func() (WGTunDevice, wgProxyFactory, error) {
++			fallbackCalls++
++			return uspTun, uspProxy, nil
++		},
++	}
++
++	err := w.Create()
++	assert.ErrorIs(t, err, uspErr)
++	assert.Equal(t, 1, fallbackCalls)
++	assert.Equal(t, 1, uspTun.createCalls)
++	assert.Nil(t, w.kernelFallback)
++}
+diff --git a/client/internal/connect.go b/client/internal/connect.go
+index c96c5f49d..ae0a40029 100644
+--- a/client/internal/connect.go
++++ b/client/internal/connect.go
+@@ -26,6 +26,7 @@ import (
+ 	"github.com/netbirdio/netbird/client/iface/wgaddr"
+ 
+ 	"github.com/netbirdio/netbird/client/iface"
++	"github.com/netbirdio/netbird/client/iface/configurer"
+ 	"github.com/netbirdio/netbird/client/iface/device"
+ 	"github.com/netbirdio/netbird/client/iface/netstack"
+ 	"github.com/netbirdio/netbird/client/internal/certproof"
+@@ -427,10 +428,14 @@ func (c *ConnectClient) run(mobileDependency MobileDependency, runningChan chan
+ 			c.clientMetrics.UpdatePushFromMgm(c.ctx, metricsConfig.GetEnabled())
+ 		}
+ 
++		awgConf := amneziawg.FromPeerConfig(loginResp.GetPeerConfig())
++		kernelInterface := !netstack.IsEnabled() &&
++			((awgConf.IsEmpty() && device.WireGuardModuleIsLoaded()) ||
++				(!awgConf.IsEmpty() && device.AmneziaWGModuleIsLoaded() && configurer.AmneziaKernelSupportsConfig(awgConf)))
+ 		localPeerState := peer.LocalPeerState{
+ 			IP:              loginResp.GetPeerConfig().GetAddress(),
+ 			PubKey:          myPrivateKey.PublicKey().String(),
+-			KernelInterface: device.WireGuardModuleIsLoaded() && !netstack.IsEnabled(),
++			KernelInterface: kernelInterface,
+ 			FQDN:            loginResp.GetPeerConfig().GetFqdn(),
+ 		}
+ 		c.statusRecorder.UpdateLocalPeerState(localPeerState)
+-- 
+2.43.0
+
