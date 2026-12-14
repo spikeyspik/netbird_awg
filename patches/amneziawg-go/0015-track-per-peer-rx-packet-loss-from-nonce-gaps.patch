@@ -1,0 +1,494 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: spikeyspik <24636111+spikeyspik@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:30:17 +0300
+Subject: [PATCH] Track per-peer RX packet loss from nonce gaps
+
+---
+ device/config.go         |   8 +
+ device/keypair.go        |  31 ++++
+ device/noise-protocol.go |   1 +
+ device/peer.go           |   6 +
+ device/receive.go        |  11 ++
+ device/rx_stats_test.go  | 342 +++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 399 insertions(+)
+ create mode 100644 device/rx_stats_test.go
+
+diff --git a/device/config.go b/device/config.go
+index d86c37f..9022b66 100644
+--- a/device/config.go
++++ b/device/config.go
+@@ -167,6 +167,14 @@ func (peer *Peer) TxBytes() uint64 {
+ 	return peer.txBytes.Load()
+ }
+ 
++func (peer *Peer) RxPacketStats() (received, expected uint64) {
++	peer.rxStats.Lock()
++	received = peer.rxStats.packetsReceived
++	expected = peer.rxStats.packetsExpected
++	peer.rxStats.Unlock()
++	return received, expected
++}
++
+ func (peer *Peer) LastHandshake() time.Time {
+ 	nano := peer.lastHandshakeNano.Load()
+ 	if nano == 0 {
+diff --git a/device/keypair.go b/device/keypair.go
+index e821809..c0bec0a 100644
+--- a/device/keypair.go
++++ b/device/keypair.go
+@@ -21,11 +21,42 @@ import (
+  * we plan to resolve this issue; whenever Go allows us to do so.
+  */
+ 
++type rxSeqTracker struct {
++	initialized bool
++	minSeen     uint64
++	maxSeen     uint64
++}
++
++func (t *rxSeqTracker) reset() {
++	*t = rxSeqTracker{}
++}
++
++func (t *rxSeqTracker) observe(counter uint64) (received, expected uint64) {
++	if !t.initialized {
++		t.initialized = true
++		t.minSeen = counter
++		t.maxSeen = counter
++		return 1, 1
++	}
++	if counter > t.maxSeen {
++		delta := counter - t.maxSeen
++		t.maxSeen = counter
++		return 1, delta
++	}
++	if counter < t.minSeen {
++		delta := t.minSeen - counter
++		t.minSeen = counter
++		return 1, delta
++	}
++	return 1, 0
++}
++
+ type Keypair struct {
+ 	sendNonce    atomic.Uint64
+ 	send         cipher.AEAD
+ 	receive      cipher.AEAD
+ 	replayFilter replay.Filter
++	rxSeq        rxSeqTracker
+ 	isInitiator  bool
+ 	created      time.Time
+ 	localIndex   uint32
+diff --git a/device/noise-protocol.go b/device/noise-protocol.go
+index c49f412..0e14a90 100644
+--- a/device/noise-protocol.go
++++ b/device/noise-protocol.go
+@@ -571,6 +571,7 @@ func (peer *Peer) BeginSymmetricSession() error {
+ 
+ 	keypair.created = time.Now()
+ 	keypair.replayFilter.Reset()
++	keypair.rxSeq.reset()
+ 	keypair.isInitiator = isInitiator
+ 	keypair.localIndex = peer.handshake.localIndex
+ 	keypair.remoteIndex = peer.handshake.remoteIndex
+diff --git a/device/peer.go b/device/peer.go
+index 1d63912..2685349 100644
+--- a/device/peer.go
++++ b/device/peer.go
+@@ -25,6 +25,12 @@ type Peer struct {
+ 	rxBytes           atomic.Uint64  // bytes received from peer
+ 	lastHandshakeNano atomic.Int64   // nano seconds since epoch
+ 
++	rxStats struct {
++		sync.Mutex
++		packetsReceived uint64
++		packetsExpected uint64
++	}
++
+ 	endpoint struct {
+ 		sync.Mutex
+ 		val            conn.Endpoint
+diff --git a/device/receive.go b/device/receive.go
+index d1901f8..7fc99e2 100644
+--- a/device/receive.go
++++ b/device/receive.go
+@@ -497,6 +497,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
+ 		validTailPacket := -1
+ 		dataPacketReceived := false
+ 		rxBytesLen := uint64(0)
++		var batchReceived, batchExpected uint64
+ 		for i, elem := range elemsContainer.elems {
+ 			if elem.packet == nil {
+ 				// decryption failed
+@@ -507,6 +508,10 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
+ 				continue
+ 			}
+ 
++			recv, exp := elem.keypair.rxSeq.observe(elem.counter)
++			batchReceived += recv
++			batchExpected += exp
++
+ 			validTailPacket = i
+ 			if peer.ReceivedWithKeypair(elem.keypair) {
+ 				peer.SetEndpointFromPacket(elem.endpoint)
+@@ -572,6 +577,12 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
+ 		}
+ 
+ 		peer.rxBytes.Add(rxBytesLen)
++		if batchReceived > 0 {
++			peer.rxStats.Lock()
++			peer.rxStats.packetsReceived += batchReceived
++			peer.rxStats.packetsExpected += batchExpected
++			peer.rxStats.Unlock()
++		}
+ 		if validTailPacket >= 0 {
+ 			peer.SetEndpointFromPacket(elemsContainer.elems[validTailPacket].endpoint)
+ 			peer.keepKeyFreshReceiving()
+diff --git a/device/rx_stats_test.go b/device/rx_stats_test.go
+new file mode 100644
+index 0000000..5934add
+--- /dev/null
++++ b/device/rx_stats_test.go
+@@ -0,0 +1,342 @@
++/* SPDX-License-Identifier: MIT
++ *
++ * Copyright (C) 2017-2025 WireGuard LLC. All Rights Reserved.
++ */
++
++package device
++
++import (
++	"sync"
++	"testing"
++	"time"
++)
++
++func TestRxSeqTracker(t *testing.T) {
++	type step struct {
++		counter  uint64
++		wantRecv uint64
++		wantExp  uint64
++		totRecv  uint64
++		totExp   uint64
++	}
++
++	tests := []struct {
++		name  string
++		steps []step
++	}{
++		{
++			name: "in-order progression",
++			steps: []step{
++				{0, 1, 1, 1, 1},
++				{1, 1, 1, 2, 2},
++				{2, 1, 1, 3, 3},
++				{3, 1, 1, 4, 4},
++				{4, 1, 1, 5, 5},
++			},
++		},
++		{
++			name: "dropped packets",
++			steps: []step{
++				{0, 1, 1, 1, 1},
++				{1, 1, 1, 2, 2},
++				{4, 1, 3, 3, 5},
++				{5, 1, 1, 4, 6},
++				{10, 1, 5, 5, 11},
++			},
++		},
++		{
++			name: "mid-stream out-of-order reconciliation",
++			steps: []step{
++				{0, 1, 1, 1, 1},
++				{3, 1, 3, 2, 4},
++				{2, 1, 0, 3, 4},
++				{1, 1, 0, 4, 4},
++				{4, 1, 1, 5, 5},
++			},
++		},
++		{
++			name: "first-packet reorder 1, 0, 2",
++			steps: []step{
++				{1, 1, 1, 1, 1},
++				{0, 1, 1, 2, 2},
++				{2, 1, 1, 3, 3},
++			},
++		},
++		{
++			name: "first-packet gap and reorder",
++			steps: []step{
++				{5, 1, 1, 1, 1},
++				{2, 1, 3, 2, 4},
++				{3, 1, 0, 3, 4},
++				{7, 1, 2, 4, 6},
++			},
++		},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			var tracker rxSeqTracker
++			var totRecv, totExp uint64
++			for i, s := range tc.steps {
++				gotRecv, gotExp := tracker.observe(s.counter)
++				if gotRecv != s.wantRecv || gotExp != s.wantExp {
++					t.Fatalf("step %d (counter=%d): observe = (%d, %d), want (%d, %d)",
++						i, s.counter, gotRecv, gotExp, s.wantRecv, s.wantExp)
++				}
++				totRecv += gotRecv
++				totExp += gotExp
++				if totRecv != s.totRecv || totExp != s.totExp {
++					t.Fatalf("step %d (counter=%d): totals = (%d, %d), want (%d, %d)",
++						i, s.counter, totRecv, totExp, s.totRecv, s.totExp)
++				}
++			}
++		})
++	}
++
++	t.Run("reset restores zero-value state", func(t *testing.T) {
++		var tracker rxSeqTracker
++		tracker.observe(10)
++		tracker.observe(15)
++		tracker.reset()
++
++		recv, exp := tracker.observe(0)
++		if recv != 1 || exp != 1 {
++			t.Fatalf("after reset observe(0) = (%d, %d), want (1, 1)", recv, exp)
++		}
++		recv, exp = tracker.observe(1)
++		if recv != 1 || exp != 1 {
++			t.Fatalf("after reset observe(1) = (%d, %d), want (1, 1)", recv, exp)
++		}
++	})
++}
++
++func TestRxSeqTrackerKeypairRotationAndLatePacket(t *testing.T) {
++	var kp1, kp2 rxSeqTracker
++	var totRecv, totExp uint64
++
++	apply := func(name string, tracker *rxSeqTracker, counter, wantRecv, wantExp uint64) {
++		t.Helper()
++		r, e := tracker.observe(counter)
++		if r != wantRecv || e != wantExp {
++			t.Fatalf("%s observe(%d) = (%d, %d), want (%d, %d)", name, counter, r, e, wantRecv, wantExp)
++		}
++		totRecv += r
++		totExp += e
++	}
++
++	// Session 1: 0, 1, 4 (packets 2 and 3 missing) -> (3, 5).
++	apply("kp1", &kp1, 0, 1, 1)
++	apply("kp1", &kp1, 1, 1, 1)
++	apply("kp1", &kp1, 4, 1, 3)
++	if totRecv != 3 || totExp != 5 {
++		t.Fatalf("after kp1: totals = (%d, %d), want (3, 5)", totRecv, totExp)
++	}
++
++	// Keypair rotation to session 2: nonces restart at 0 -> +(3, 3) => (6, 8).
++	apply("kp2", &kp2, 0, 1, 1)
++	apply("kp2", &kp2, 1, 1, 1)
++	apply("kp2", &kp2, 2, 1, 1)
++	if totRecv != 6 || totExp != 8 {
++		t.Fatalf("after kp2: totals = (%d, %d), want (6, 8)", totRecv, totExp)
++	}
++
++	// Late reordered packet arrives on old keypair kp1: fills gap without increasing expected.
++	apply("kp1-late-in-window", &kp1, 2, 1, 0)
++	if totRecv != 7 || totExp != 8 {
++		t.Fatalf("after late in-window packet on kp1: totals = (%d, %d), want (7, 8)", totRecv, totExp)
++	}
++
++	// Late packet beyond kp1's previous maxSeen arrives on kp1.
++	apply("kp1-late-advance", &kp1, 6, 1, 2)
++	if totRecv != 8 || totExp != 10 {
++		t.Fatalf("after late advancing packet on kp1: totals = (%d, %d), want (8, 10)", totRecv, totExp)
++	}
++
++	// Session 2 continues unaffected by late packets on session 1.
++	apply("kp2-continue", &kp2, 3, 1, 1)
++	if totRecv != 9 || totExp != 11 {
++		t.Fatalf("after kp2 continues: totals = (%d, %d), want (9, 11)", totRecv, totExp)
++	}
++}
++
++type rxTestPacket struct {
++	keypair     *Keypair
++	counter     uint64
++	decryptFail bool
++}
++
++func enqueueInboundBatch(dev *Device, peer *Peer, ep *Keypair, packets []rxTestPacket, endpointAddr string, t *testing.T) {
++	t.Helper()
++	endpoint := testEndpoint(t, dev, endpointAddr)
++	container := dev.GetInboundElementsContainer()
++	for _, p := range packets {
++		elem := dev.GetInboundElement()
++		elem.buffer = dev.GetMessageBuffer()
++		elem.keypair = p.keypair
++		if elem.keypair == nil {
++			elem.keypair = ep
++		}
++		elem.counter = p.counter
++		elem.endpoint = endpoint
++		if p.decryptFail {
++			elem.packet = nil
++		} else {
++			// Empty decrypted payload is a valid WireGuard keepalive packet:
++			// passes decryption check, ValidateCounter, and rxSeq observation.
++			elem.packet = elem.buffer[:0]
++		}
++		container.elems = append(container.elems, elem)
++	}
++	peer.queue.inbound.c <- container
++}
++
++func TestPeerRxPacketStatsEndToEnd(t *testing.T) {
++	dev := newConfigTestDevice(t)
++	pk := randomPublicKey(t)
++	if err := dev.ConfigurePeer(pk, PeerConfig{Endpoint: testEndpoint(t, dev, "127.0.0.1:1234")}); err != nil {
++		t.Fatalf("configure peer: %v", err)
++	}
++	peer := dev.LookupPeer(pk)
++
++	if recv, exp := peer.RxPacketStats(); recv != 0 || exp != 0 {
++		t.Fatalf("initial RxPacketStats = (%d, %d), want (0, 0)", recv, exp)
++	}
++
++	kp1 := &Keypair{created: time.Now()}
++	kp1.replayFilter.Reset()
++	kp1.rxSeq.reset()
++
++	kp2 := &Keypair{created: time.Now()}
++	kp2.replayFilter.Reset()
++	kp2.rxSeq.reset()
++
++	peer.Start()
++
++	// Batch 1: in-order (0, 1), drop (4), reorder (2), duplicates (0, 2, 4),
++	// failed decryption (99), over-limit counter (RejectAfterMessages).
++	// Expected contribution from kp1: received=4, expected=5 (span [0..4]).
++	enqueueInboundBatch(dev, peer, kp1, []rxTestPacket{
++		{counter: 0},
++		{counter: 1},
++		{counter: 4},
++		{counter: 2},
++		{counter: 0},                     // replay duplicate
++		{counter: 2},                     // replay duplicate
++		{counter: 4},                     // replay duplicate
++		{counter: 99, decryptFail: true}, // decryption failure
++		{counter: RejectAfterMessages},   // rejected by replay filter limit
++	}, "127.0.0.1:1234", t)
++
++	// Batch 2: keypair rotation to kp2 with first-packet reorder (1, 0, 2) + duplicate (1),
++	// followed by late reordered packet (3) on old kp1 and duplicate (3) on kp1.
++	// kp2 contributes (3, 3); kp1 late packet 3 contributes (1, 0).
++	// Total: received = 4 + 3 + 1 = 8, expected = 5 + 3 + 0 = 8.
++	enqueueInboundBatch(dev, peer, nil, []rxTestPacket{
++		{keypair: kp2, counter: 1},
++		{keypair: kp2, counter: 0},
++		{keypair: kp2, counter: 2},
++		{keypair: kp2, counter: 1}, // replay duplicate on kp2
++		{keypair: kp1, counter: 3}, // late fill-in on kp1
++		{keypair: kp1, counter: 3}, // replay duplicate of late packet on kp1
++	}, "127.0.0.1:1234", t)
++
++	// Stopping the peer flushes peer.queue.inbound.c up to the nil sentinel
++	// before RoutineSequentialReceiver exits.
++	peer.Stop()
++
++	recv, exp := peer.RxPacketStats()
++	if recv != 8 || exp != 8 {
++		t.Fatalf("RxPacketStats = (%d, %d), want (8, 8)", recv, exp)
++	}
++}
++
++func TestPeerRxPacketStatsConcurrentReadRace(t *testing.T) {
++	dev := newConfigTestDevice(t)
++	pk := randomPublicKey(t)
++	if err := dev.ConfigurePeer(pk, PeerConfig{Endpoint: testEndpoint(t, dev, "127.0.0.1:1234")}); err != nil {
++		t.Fatalf("configure peer: %v", err)
++	}
++	peer := dev.LookupPeer(pk)
++
++	kp1 := &Keypair{created: time.Now()}
++	kp1.replayFilter.Reset()
++	kp1.rxSeq.reset()
++
++	kp2 := &Keypair{created: time.Now()}
++	kp2.replayFilter.Reset()
++	kp2.rxSeq.reset()
++
++	peer.Start()
++
++	done := make(chan struct{})
++	var readers sync.WaitGroup
++	errCh := make(chan string, 4)
++
++	for range 4 {
++		readers.Add(1)
++		go func() {
++			defer readers.Done()
++			var prevRecv, prevExp uint64
++			for {
++				select {
++				case <-done:
++					return
++				default:
++				}
++				recv, exp := peer.RxPacketStats()
++				if recv > exp {
++					select {
++					case errCh <- "observed received > expected":
++					default:
++					}
++					return
++				}
++				if recv < prevRecv || exp < prevExp {
++					select {
++					case errCh <- "observed non-monotonic RxPacketStats":
++					default:
++					}
++					return
++				}
++				prevRecv, prevExp = recv, exp
++			}
++		}()
++	}
++
++	const batches = 50
++	// Each batch sends 4 distinct counters on kp1 with a 1-packet gap every batch
++	// (c, c+1, c+3, c+4 -> 4 received, 5 expected per batch, plus a duplicate of c+1).
++	for b := range uint64(batches) {
++		base := b * 5
++		enqueueInboundBatch(dev, peer, kp1, []rxTestPacket{
++			{counter: base},
++			{counter: base + 1},
++			{counter: base + 1}, // duplicate rejected by replay filter
++			{counter: base + 3},
++			{counter: base + 4},
++		}, "127.0.0.1:1234", t)
++	}
++	// Plus one batch on kp2 with 3 in-order packets.
++	enqueueInboundBatch(dev, peer, kp2, []rxTestPacket{
++		{counter: 0},
++		{counter: 1},
++		{counter: 2},
++	}, "127.0.0.1:1234", t)
++
++	peer.Stop()
++	close(done)
++	readers.Wait()
++
++	select {
++	case msg := <-errCh:
++		t.Fatal(msg)
++	default:
++	}
++
++	wantRecv := uint64(batches*4 + 3)
++	wantExp := uint64(batches*5 + 3)
++	recv, exp := peer.RxPacketStats()
++	if recv != wantRecv || exp != wantExp {
++		t.Fatalf("RxPacketStats = (%d, %d), want (%d, %d)", recv, exp, wantRecv, wantExp)
++	}
++}

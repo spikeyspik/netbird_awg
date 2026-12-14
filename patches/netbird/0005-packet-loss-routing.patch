@@ -1,0 +1,1200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: spikeyspik <24636111+spikeyspik@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:40:48 +0300
+Subject: [PATCH] client: factor RX packet loss into HA route selection
+
+---
+ client/iface/configurer/usp.go                |  15 +-
+ client/iface/configurer/wgshow.go             |  16 +-
+ client/internal/routemanager/client/client.go | 165 +++++-
+ client/internal/routemanager/client/loss.go   | 275 +++++++++
+ .../internal/routemanager/client/loss_test.go | 533 ++++++++++++++++++
+ 5 files changed, 968 insertions(+), 36 deletions(-)
+ create mode 100644 client/internal/routemanager/client/loss.go
+ create mode 100644 client/internal/routemanager/client/loss_test.go
+
+diff --git a/client/iface/configurer/usp.go b/client/iface/configurer/usp.go
+index 34561f77d..5ed920c2d 100644
+--- a/client/iface/configurer/usp.go
++++ b/client/iface/configurer/usp.go
+@@ -298,13 +298,16 @@ func (c *WGUSPConfigurer) fetchStats() (map[string]WGStats, error) {
+ }
+ 
+ func peerStats(peer *wgbackend.Peer) Peer {
++	rxReceived, rxExpected := peer.RxPacketStats()
+ 	stats := Peer{
+-		PublicKey:     wgtypes.Key(peer.PublicKey()).String(),
+-		AllowedIPs:    prefixesToIPNets(peer.AllowedIPs()),
+-		TxBytes:       int64(peer.TxBytes()),
+-		RxBytes:       int64(peer.RxBytes()),
+-		LastHandshake: peer.LastHandshake(),
+-		PresharedKey:  [32]byte(peer.PresharedKey()),
++		PublicKey:         wgtypes.Key(peer.PublicKey()).String(),
++		AllowedIPs:        prefixesToIPNets(peer.AllowedIPs()),
++		TxBytes:           int64(peer.TxBytes()),
++		RxBytes:           int64(peer.RxBytes()),
++		RxPacketsReceived: rxReceived,
++		RxPacketsExpected: rxExpected,
++		LastHandshake:     peer.LastHandshake(),
++		PresharedKey:      [32]byte(peer.PresharedKey()),
+ 	}
+ 	if addrPort, ok := endpointAddrPort(peer.Endpoint()); ok {
+ 		stats.Endpoint = net.UDPAddr{IP: addrPort.Addr().AsSlice(), Port: int(addrPort.Port())}
+diff --git a/client/iface/configurer/wgshow.go b/client/iface/configurer/wgshow.go
+index 4a5c31160..2a8cf3cc9 100644
+--- a/client/iface/configurer/wgshow.go
++++ b/client/iface/configurer/wgshow.go
+@@ -6,13 +6,15 @@ import (
+ )
+ 
+ type Peer struct {
+-	PublicKey     string
+-	Endpoint      net.UDPAddr
+-	AllowedIPs    []net.IPNet
+-	TxBytes       int64
+-	RxBytes       int64
+-	LastHandshake time.Time
+-	PresharedKey  [32]byte
++	PublicKey         string
++	Endpoint          net.UDPAddr
++	AllowedIPs        []net.IPNet
++	TxBytes           int64
++	RxBytes           int64
++	RxPacketsReceived uint64
++	RxPacketsExpected uint64
++	LastHandshake     time.Time
++	PresharedKey      [32]byte
+ }
+ 
+ type Stats struct {
+diff --git a/client/internal/routemanager/client/client.go b/client/internal/routemanager/client/client.go
+index 96c2d5dcb..9c5fb33b2 100644
+--- a/client/internal/routemanager/client/client.go
++++ b/client/internal/routemanager/client/client.go
+@@ -96,6 +96,7 @@ const (
+ 	switchReasonMetric       switchReason = "lower route metric"
+ 	switchReasonDirect       switchReason = "direct connection preferred over relayed"
+ 	switchReasonLatency      switchReason = "lower latency"
++	switchReasonPacketLoss   switchReason = "lower packet loss"
+ 	switchReasonRouteChanged switchReason = "route assigned to a different routing peer"
+ )
+ 
+@@ -107,6 +108,7 @@ const (
+ 	holdLatencyDwell
+ 	holdLatencyUnmeasured
+ 	holdRelayedDelay
++	holdPacketLossDwell
+ )
+ 
+ type routerPeerStatus struct {
+@@ -114,7 +116,8 @@ type routerPeerStatus struct {
+ 	relayed bool
+ 	latency time.Duration
+ 	// noise is the uncertainty of latency, see peer.LatencySample
+-	noise time.Duration
++	noise      time.Duration
++	packetLoss float64
+ }
+ 
+ func (s routerPeerStatus) isDirect() bool {
+@@ -124,13 +127,14 @@ func (s routerPeerStatus) isDirect() bool {
+ // routeCandidate is a route considered for selection, together with the
+ // selection criteria derived from the state of its routing peer.
+ type routeCandidate struct {
+-	id        route.ID
+-	peer      string
+-	metric    int
+-	connected bool
+-	relayed   bool
+-	latency   time.Duration
+-	noise     time.Duration
++	id         route.ID
++	peer       string
++	metric     int
++	connected  bool
++	relayed    bool
++	latency    time.Duration
++	noise      time.Duration
++	packetLoss float64
+ 	// measured is false while the peer has no latency sample, as right after a
+ 	// direct connection comes up: latency then holds unknownLatency
+ 	measured bool
+@@ -143,14 +147,15 @@ func newRouteCandidate(r *route.Route, status routerPeerStatus) routeCandidate {
+ 	}
+ 
+ 	return routeCandidate{
+-		id:        r.ID,
+-		peer:      r.Peer,
+-		metric:    r.Metric,
+-		connected: status.status == peer.StatusConnected,
+-		relayed:   status.relayed,
+-		latency:   latency,
+-		noise:     status.noise,
+-		measured:  status.latency > 0,
++		id:         r.ID,
++		peer:       r.Peer,
++		metric:     r.Metric,
++		connected:  status.status == peer.StatusConnected,
++		relayed:    status.relayed,
++		latency:    latency,
++		noise:      status.noise,
++		packetLoss: status.packetLoss,
++		measured:   status.latency > 0,
+ 	}
+ }
+ 
+@@ -194,6 +199,21 @@ func (c routeCandidate) winsOnlyOnRelay(o routeCandidate) bool {
+ 	return c.connected == o.connected && c.metric == o.metric && o.relayed && !c.relayed
+ }
+ 
++func (c routeCandidate) isDegraded() bool {
++	return c.packetLoss >= lossDegradedThreshold
++}
++
++func (c routeCandidate) effectiveLatency() time.Duration {
++	if c.packetLoss <= lossCleanThreshold {
++		return c.latency
++	}
++	penalty := time.Duration((c.packetLoss - lossCleanThreshold) * 100 * float64(lossLatencyPenaltyPerPct))
++	if c.latency >= unknownLatency || penalty >= unknownLatency-c.latency {
++		return unknownLatency
++	}
++	return c.latency + penalty
++}
++
+ // switchReasonOver names the criterion on which c replaces the current o.
+ func (c routeCandidate) switchReasonOver(o routeCandidate) switchReason {
+ 	switch {
+@@ -203,6 +223,12 @@ func (c routeCandidate) switchReasonOver(o routeCandidate) switchReason {
+ 		return switchReasonMetric
+ 	case c.relayed != o.relayed:
+ 		return switchReasonDirect
++	case o.isDegraded() && o.packetLoss-c.packetLoss >= lossSwitchMinDiff:
++		return switchReasonPacketLoss
++	case c.latency >= o.latency && c.effectiveLatency() < o.effectiveLatency():
++		return switchReasonPacketLoss
++	case c.effectiveLatency() == o.effectiveLatency() && o.packetLoss-c.packetLoss >= lossSwitchMinDiff:
++		return switchReasonPacketLoss
+ 	default:
+ 		return switchReasonLatency
+ 	}
+@@ -212,11 +238,21 @@ func (c routeCandidate) betterThan(o routeCandidate) bool {
+ 	if tier := c.tierCompare(o); tier != 0 {
+ 		return tier > 0
+ 	}
++	if c.isDegraded() != o.isDegraded() {
++		return !c.isDegraded()
++	}
++	if cEff, oEff := c.effectiveLatency(), o.effectiveLatency(); cEff != oEff {
++		return cEff < oEff
++	}
+ 
+-	return c.latency < o.latency
++	return c.packetLoss < o.packetLoss
+ }
+ 
+ func (c routeCandidate) String() string {
++	if c.packetLoss > 0 {
++		return fmt.Sprintf("connected: %t, metric: %d, relayed: %t, latency: %v +/- %v, loss: %.1f%%",
++			c.connected, c.metric, c.relayed, c.latency, c.noise, c.packetLoss*100)
++	}
+ 	return fmt.Sprintf("connected: %t, metric: %d, relayed: %t, latency: %v +/- %v", c.connected, c.metric, c.relayed, c.latency, c.noise)
+ }
+ 
+@@ -321,6 +357,7 @@ type Watcher struct {
+ 	stopped      bool
+ 	handler      RouteHandler
+ 	updateSerial uint64
++	lossMonitor  *lossMonitor
+ 	// reconcileAllowedIPs re-applies a routing peer's routed allowed IPs when
+ 	// it connects while keeping the route, see keepChosenRoute. May be nil.
+ 	reconcileAllowedIPs func(peerKey string) error
+@@ -346,6 +383,7 @@ func NewWatcher(config WatcherConfig) *Watcher {
+ 		handler:             config.Handler,
+ 		currentChosenStatus: nil,
+ 		relayedSwitch:       relayedSwitch(),
++		lossMonitor:         newLossMonitor(),
+ 		reconcileAllowedIPs: config.ReconcileAllowedIPs,
+ 	}
+ 	return client
+@@ -353,22 +391,67 @@ func NewWatcher(config WatcherConfig) *Watcher {
+ 
+ func (w *Watcher) getRouterPeerStatuses() map[route.ID]routerPeerStatus {
+ 	routePeerStatuses := make(map[route.ID]routerPeerStatus)
++	now := time.Now()
+ 	for _, r := range w.routes {
+ 		peerStatus, err := w.statusRecorder.GetPeer(r.Peer)
+ 		if err != nil {
+ 			log.Debugf("couldn't fetch peer state %v: %v", r.Peer, err)
+ 			continue
+ 		}
++		var packetLoss float64
++		if w.lossMonitor != nil {
++			packetLoss = w.lossMonitor.Loss(r.Peer, now)
++		}
+ 		routePeerStatuses[r.ID] = routerPeerStatus{
+-			status:  peerStatus.ConnStatus,
+-			relayed: peerStatus.Relayed,
+-			latency: peerStatus.Latency,
+-			noise:   peerStatus.LatencyNoise,
++			status:     peerStatus.ConnStatus,
++			relayed:    peerStatus.Relayed,
++			latency:    peerStatus.Latency,
++			noise:      peerStatus.LatencyNoise,
++			packetLoss: packetLoss,
+ 		}
+ 	}
+ 	return routePeerStatuses
+ }
+ 
++func (w *Watcher) samplePacketLoss() bool {
++	if w.lossMonitor == nil || w.wgInterface == nil {
++		return false
++	}
++	if !w.wgInterface.IsUserspaceBind() {
++		return false
++	}
++	provider, ok := w.wgInterface.(fullStatsProvider)
++	if !ok {
++		return false
++	}
++
++	stats, err := provider.FullStats()
++	if err != nil {
++		log.Debugf("failed to fetch WireGuard stats for packet loss sampling on [%v]: %v", w.handler, err)
++		return false
++	}
++	if stats == nil {
++		return false
++	}
++
++	routePeers := make(map[string]struct{}, len(w.routes))
++	for _, r := range w.routes {
++		routePeers[r.Peer] = struct{}{}
++	}
++
++	now := time.Now()
++	changed := false
++	for _, p := range stats.Peers {
++		if _, ok := routePeers[p.PublicKey]; !ok {
++			continue
++		}
++		if w.lossMonitor.Observe(p.PublicKey, p.RxPacketsReceived, p.RxPacketsExpected, now) {
++			changed = true
++		}
++	}
++	return changed
++}
++
+ // getBestRouteFromStatuses determines the most optimal route from the available routes
+ // within a Watcher, taking into account peer connection status, route metrics, and
+ // preference for non-relayed and direct connections.
+@@ -522,6 +605,23 @@ func (w *Watcher) shouldSwitchRoute(current, candidate routeCandidate) bool {
+ 		return true
+ 	}
+ 
++	// Escaping a degraded current peer (>= 5% RX packet loss) takes priority
++	// over waiting for standby RTT measurements or clearing RTT switch margins
++	// whenever the candidate improves loss by at least lossSwitchMinDiff (whether
++	// the candidate is clean or less severely degraded).
++	if current.isDegraded() && current.packetLoss-candidate.packetLoss >= lossSwitchMinDiff {
++		if dwelled := time.Since(w.lastSwitch); dwelled < latencySwitchMinDwell {
++			if level := w.holdLevel(candidate, holdPacketLossDwell); log.IsLevelEnabled(level) {
++				log.StandardLogger().Logf(level,
++					"keeping degraded routing peer %s for [%v] over %s: chosen %v ago, below the %v minimum dwell time",
++					current.peer, w.handler, candidate.peer, dwelled.Round(time.Second), latencySwitchMinDwell)
++			}
++			return false
++		}
++		w.latencySwitch = true
++		return true
++	}
++
+ 	// Without a sample on both sides there is no gain to weigh. A direct
+ 	// connection reports no latency until its first sample, so comparing it as
+ 	// unknownLatency would move the route away from a peer that just recovered.
+@@ -536,12 +636,13 @@ func (w *Watcher) shouldSwitchRoute(current, candidate routeCandidate) bool {
+ 		return false
+ 	}
+ 
+-	gain := current.latency - candidate.latency
++	currentEff := current.effectiveLatency()
++	gain := currentEff - candidate.effectiveLatency()
+ 	if margin := switchMargin(current, candidate); gain < margin {
+ 		if level := w.holdLevel(candidate, holdLatencyMargin); log.IsLevelEnabled(level) {
+ 			log.StandardLogger().Logf(level,
+ 				"keeping routing peer %s for [%v] over %s: latency gain %v on %v is below the %v switch margin (%s)",
+-				current.peer, w.handler, candidate.peer, gain, current.latency, margin, candidate)
++				current.peer, w.handler, candidate.peer, gain, currentEff, margin, candidate)
+ 		}
+ 		return false
+ 	}
+@@ -903,6 +1004,9 @@ func (w *Watcher) recalculateRoutes(rsn reason, routerPeerStatuses map[route.ID]
+ 		w.lastSwitch = time.Now()
+ 	}
+ 	if previous != nil {
++		if w.lossMonitor != nil && previous.Peer != newChosenRoute.Peer {
++			w.lossMonitor.MarkInactive(previous.Peer, time.Now())
++		}
+ 		w.routingPeerSwitchEvent(previous, newChosenRoute)
+ 	}
+ 
+@@ -1071,6 +1175,13 @@ func (w *Watcher) classifyUpdate(update RoutesUpdate) bool {
+ 	}
+ 
+ 	w.routes = updateMap
++	if w.lossMonitor != nil {
++		activePeers := make(map[string]struct{}, len(w.routes))
++		for _, r := range w.routes {
++			activePeers[r.Peer] = struct{}{}
++		}
++		w.lossMonitor.Prune(activePeers)
++	}
+ 	return isUpdateMapDifferent
+ }
+ 
+@@ -1089,6 +1200,8 @@ func (w *Watcher) Start() {
+ 
+ 	reeval := time.NewTicker(routeReevalInterval)
+ 	defer reeval.Stop()
++	lossTicker := time.NewTicker(lossSampleInterval)
++	defer lossTicker.Stop()
+ 	defer func() {
+ 		if w.relayedHold != nil {
+ 			w.relayedHold.Stop()
+@@ -1099,6 +1212,12 @@ func (w *Watcher) Start() {
+ 		select {
+ 		case <-w.ctx.Done():
+ 			return
++		case <-lossTicker.C:
++			if len(w.routes) > 1 && w.wgInterface != nil && w.samplePacketLoss() {
++				if err := w.recalculateRoutes(reasonPeerUpdate, w.getRouterPeerStatuses()); err != nil {
++					log.Errorf("Failed to recalculate routes after packet loss update for network [%v]: %v", w.handler, err)
++				}
++			}
+ 		case <-reeval.C:
+ 			if err := w.recalculateRoutes(reasonPeerUpdate, w.getRouterPeerStatuses()); err != nil {
+ 				log.Errorf("Failed to re-evaluate routes for network [%v]: %v", w.handler, err)
+diff --git a/client/internal/routemanager/client/loss.go b/client/internal/routemanager/client/loss.go
+new file mode 100644
+index 000000000..5f7ae94d3
+--- /dev/null
++++ b/client/internal/routemanager/client/loss.go
+@@ -0,0 +1,275 @@
++package client
++
++import (
++	"math"
++	"time"
++
++	"github.com/netbirdio/netbird/client/iface/configurer"
++)
++
++const (
++	// lossSampleInterval is how often RX packet counters are sampled from
++	// WireGuard to estimate per-peer packet loss.
++	lossSampleInterval = 5 * time.Second
++
++	// minLossPackets is the minimum number of expected packets in an
++	// accumulation window before updating the EWMA loss estimate.
++	minLossPackets = 20
++
++	// lossEWMAAlpha is the smoothing factor for new packet loss samples.
++	lossEWMAAlpha = 0.4
++
++	// lossHoldCooldown freezes recorded loss after traffic stops or moves away
++	// from a degraded peer, preventing immediate bounce-back to a lower-RTT peer.
++	lossHoldCooldown = 60 * time.Second
++
++	// maxDegradedStreak caps exponential hold cooldown backoff at 480s
++	// (60s -> 120s -> 240s -> 480s) for repeatedly degraded peers.
++	maxDegradedStreak = 4
++
++	// lossPartialWindowExpiry discards a partial packet accumulation window
++	// (< minLossPackets) if it spans longer than this duration without closing.
++	lossPartialWindowExpiry = 60 * time.Second
++
++	// lossDecayHalfLife is the exponential decay half-life applied after
++	// lossHoldCooldown elapses without fresh samples.
++	lossDecayHalfLife = 60 * time.Second
++
++	// lossClearThreshold clears decayed loss to zero once it falls below 0.5%.
++	lossClearThreshold = 0.005
++
++	// lossNotifyDelta is the minimum change in packet loss required to trigger
++	// an immediate route re-evaluation (unless degraded status flips).
++	lossNotifyDelta = 0.02
++
++	// lossDegradedThreshold marks a routing peer as degraded at >= 5% loss.
++	lossDegradedThreshold = 0.05
++
++	// lossCleanThreshold is the loss ceiling below which no latency penalty is
++	// added; 2%..5% forms the penalty/hysteresis band.
++	lossCleanThreshold = 0.02
++
++	// lossSwitchMinDiff is the minimum loss advantage required for a
++	// loss-driven route switch or tie-break.
++	lossSwitchMinDiff = 0.03
++
++	// lossLatencyPenaltyPerPct adds +15ms of effective latency per 1% packet
++	// loss above lossCleanThreshold.
++	lossLatencyPenaltyPerPct = 15 * time.Millisecond
++)
++
++type fullStatsProvider interface {
++	FullStats() (*configurer.Stats, error)
++}
++
++type peerLossState struct {
++	initialized    bool
++	prevReceived   uint64
++	prevExpected   uint64
++	accumReceived  uint64
++	accumExpected  uint64
++	accumStart     time.Time
++	loss           float64
++	hasSample      bool
++	lastActive     time.Time
++	inactiveSince  time.Time
++	lastNotified   float64
++	degradedStreak int
++}
++
++func (s *peerLossState) holdCooldown() time.Duration {
++	if s.degradedStreak <= 1 {
++		return lossHoldCooldown
++	}
++	shift := s.degradedStreak - 1
++	if shift > maxDegradedStreak-1 {
++		shift = maxDegradedStreak - 1
++	}
++	return lossHoldCooldown << shift
++}
++
++func (s *peerLossState) currentLoss(now time.Time) float64 {
++	if !s.hasSample || s.loss <= 0 {
++		return 0
++	}
++
++	var anchor time.Time
++	switch {
++	case !s.inactiveSince.IsZero():
++		anchor = s.inactiveSince
++	case !s.lastActive.IsZero():
++		anchor = s.lastActive
++	default:
++		return s.loss
++	}
++
++	cooldown := s.holdCooldown()
++	idle := now.Sub(anchor)
++	if idle <= cooldown {
++		return s.loss
++	}
++
++	decayed := s.loss * math.Pow(0.5, (idle-cooldown).Seconds()/lossDecayHalfLife.Seconds())
++	if decayed < lossClearThreshold {
++		return 0
++	}
++	return decayed
++}
++
++func (s *peerLossState) notifyIfChanged(current float64) bool {
++	wasDegraded := s.lastNotified >= lossDegradedThreshold
++	isDegraded := current >= lossDegradedThreshold
++	if wasDegraded != isDegraded || math.Abs(current-s.lastNotified) >= lossNotifyDelta {
++		s.lastNotified = current
++		return true
++	}
++	return false
++}
++
++// lossMonitor tracks per-peer RX packet loss estimates from cumulative
++// WireGuard packet counters, with EWMA smoothing and cooldown/decay when peers
++// go inactive.
++type lossMonitor struct {
++	peers map[string]*peerLossState
++}
++
++func newLossMonitor() *lossMonitor {
++	return &lossMonitor{
++		peers: make(map[string]*peerLossState),
++	}
++}
++
++// Observe ingests cumulative received/expected RX packet counters for peerKey
++// at time now and reports whether the peer's effective loss changed enough to
++// warrant route re-evaluation.
++func (m *lossMonitor) Observe(peerKey string, received, expected uint64, now time.Time) bool {
++	s, ok := m.peers[peerKey]
++	if !ok {
++		s = &peerLossState{}
++		m.peers[peerKey] = s
++	}
++
++	if !s.initialized {
++		s.prevReceived = received
++		s.prevExpected = expected
++		s.initialized = true
++		return false
++	}
++
++	if expected < s.prevExpected || received < s.prevReceived {
++		// Peer recreated or counters reset: re-baseline while preserving any
++		// existing loss and decay timestamps.
++		s.prevReceived = received
++		s.prevExpected = expected
++		s.accumReceived = 0
++		s.accumExpected = 0
++		s.accumStart = time.Time{}
++		return false
++	}
++
++	dExp := expected - s.prevExpected
++	dRec := received - s.prevReceived
++	s.prevExpected = expected
++	s.prevReceived = received
++
++	if dExp == 0 && dRec == 0 {
++		return s.notifyIfChanged(s.currentLoss(now))
++	}
++
++	if dExp > 0 && !s.inactiveSince.IsZero() {
++		cur := s.currentLoss(now)
++		s.loss = cur
++		if cur == 0 {
++			s.hasSample = false
++		}
++		s.inactiveSince = time.Time{}
++		s.lastActive = now
++	}
++
++	if s.accumExpected > 0 && !s.accumStart.IsZero() && now.Sub(s.accumStart) > lossPartialWindowExpiry {
++		s.accumExpected = 0
++		s.accumReceived = 0
++		s.accumStart = time.Time{}
++	}
++
++	if s.accumExpected == 0 && dExp == 0 {
++		// Discard late received-only deltas when no expected window is active
++		// (e.g. right after expiring a stale partial window) so stale credits
++		// cannot carry into and mask loss on the next fresh window.
++		return s.notifyIfChanged(s.currentLoss(now))
++	}
++	if s.accumExpected == 0 {
++		s.accumStart = now
++	}
++	s.accumExpected += dExp
++	s.accumReceived += dRec
++	if s.accumExpected < minLossPackets {
++		return s.notifyIfChanged(s.currentLoss(now))
++	}
++
++	var lost uint64
++	if s.accumExpected > s.accumReceived {
++		lost = s.accumExpected - s.accumReceived
++	}
++	sample := float64(lost) / float64(s.accumExpected)
++	if sample < 0 {
++		sample = 0
++	} else if sample > 1 {
++		sample = 1
++	}
++
++	if !s.hasSample {
++		s.loss = sample
++		s.hasSample = true
++	} else {
++		prev := s.currentLoss(now)
++		s.loss = lossEWMAAlpha*sample + (1-lossEWMAAlpha)*prev
++	}
++	if s.loss < lossCleanThreshold {
++		s.degradedStreak = 0
++	}
++
++	s.accumExpected = 0
++	s.accumReceived = 0
++	s.accumStart = time.Time{}
++	s.lastActive = now
++	s.inactiveSince = time.Time{}
++
++	return s.notifyIfChanged(s.loss)
++}
++
++// MarkInactive anchors the hold cooldown window when traffic moves away from
++// peerKey, so its recorded loss stays frozen before decaying. Repeated
++// degradation doubles the cooldown up to 480s until a clean sample resets it.
++func (m *lossMonitor) MarkInactive(peerKey string, now time.Time) {
++	s, ok := m.peers[peerKey]
++	if !ok || !s.hasSample || !s.inactiveSince.IsZero() {
++		return
++	}
++	if cur := s.currentLoss(now); cur > 0 {
++		s.loss = cur
++		s.inactiveSince = now
++		if cur >= lossDegradedThreshold && s.degradedStreak < maxDegradedStreak {
++			s.degradedStreak++
++		}
++	}
++}
++
++// Loss returns the peer's current packet loss estimate in [0, 1] after applying
++// hold cooldown and exponential decay.
++func (m *lossMonitor) Loss(peerKey string, now time.Time) float64 {
++	s, ok := m.peers[peerKey]
++	if !ok {
++		return 0
++	}
++	return s.currentLoss(now)
++}
++
++// Prune removes tracked peers that are no longer present in activePeers.
++func (m *lossMonitor) Prune(activePeers map[string]struct{}) {
++	for peerKey := range m.peers {
++		if _, ok := activePeers[peerKey]; !ok {
++			delete(m.peers, peerKey)
++		}
++	}
++}
+diff --git a/client/internal/routemanager/client/loss_test.go b/client/internal/routemanager/client/loss_test.go
+new file mode 100644
+index 000000000..d39cca54b
+--- /dev/null
++++ b/client/internal/routemanager/client/loss_test.go
+@@ -0,0 +1,533 @@
++package client
++
++import (
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"github.com/netbirdio/netbird/client/iface/configurer"
++	"github.com/netbirdio/netbird/client/internal/peer"
++	"github.com/netbirdio/netbird/client/internal/routemanager/iface"
++	"github.com/netbirdio/netbird/route"
++)
++
++func TestLossMonitorBelowMinPackets(t *testing.T) {
++	m := newLossMonitor()
++	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
++
++	// First observation establishes baseline.
++	assert.False(t, m.Observe("peer1", 100, 100, t0))
++	assert.Zero(t, m.Loss("peer1", t0))
++
++	// Accumulate 19 expected packets with heavy loss (< minLossPackets): still no sample.
++	assert.False(t, m.Observe("peer1", 105, 110, t0.Add(5*time.Second)))
++	assert.Zero(t, m.Loss("peer1", t0.Add(5*time.Second)))
++
++	assert.False(t, m.Observe("peer1", 110, 119, t0.Add(10*time.Second)))
++	assert.Zero(t, m.Loss("peer1", t0.Add(10*time.Second)))
++
++	// One more expected packet reaches minLossPackets (20 expected, 11 received -> 45% loss).
++	assert.True(t, m.Observe("peer1", 111, 120, t0.Add(15*time.Second)))
++	assert.InDelta(t, 0.45, m.Loss("peer1", t0.Add(15*time.Second)), 1e-9)
++}
++
++func TestLossMonitorSteadyLossAndEWMA(t *testing.T) {
++	m := newLossMonitor()
++	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
++
++	// Baseline.
++	assert.False(t, m.Observe("peer1", 0, 0, t0))
++
++	// First batch: 90 received of 100 expected -> 10% loss.
++	assert.True(t, m.Observe("peer1", 90, 100, t0.Add(5*time.Second)))
++	assert.InDelta(t, 0.10, m.Loss("peer1", t0.Add(5*time.Second)), 1e-9)
++
++	// Second steady 10% batch -> EWMA remains 10%, delta < lossNotifyDelta.
++	assert.False(t, m.Observe("peer1", 180, 200, t0.Add(10*time.Second)))
++	assert.InDelta(t, 0.10, m.Loss("peer1", t0.Add(10*time.Second)), 1e-9)
++
++	// Recovery batch (0% loss): 0.4*0 + 0.6*0.10 = 0.06 (delta 0.04 >= 0.02 -> notifies).
++	assert.True(t, m.Observe("peer1", 280, 300, t0.Add(15*time.Second)))
++	assert.InDelta(t, 0.06, m.Loss("peer1", t0.Add(15*time.Second)), 1e-9)
++
++	// Next recovery batch (0% loss): 0.4*0 + 0.6*0.06 = 0.036 (flips degraded -> clean, notifies).
++	assert.True(t, m.Observe("peer1", 380, 400, t0.Add(20*time.Second)))
++	assert.InDelta(t, 0.036, m.Loss("peer1", t0.Add(20*time.Second)), 1e-9)
++}
++
++func TestLossMonitorReorderedPacketsClampedToZero(t *testing.T) {
++	m := newLossMonitor()
++	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
++
++	assert.False(t, m.Observe("peer1", 10, 15, t0))
++	// Late reordered packets arrive so dRec (25) > dExp (20): loss must clamp to 0 without underflow.
++	assert.False(t, m.Observe("peer1", 35, 35, t0.Add(5*time.Second)))
++	assert.Zero(t, m.Loss("peer1", t0.Add(5*time.Second)))
++}
++
++func TestLossMonitorCounterResetPreservesCooldownWithoutWraparound(t *testing.T) {
++	m := newLossMonitor()
++	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
++
++	assert.False(t, m.Observe("peer1", 1000, 1000, t0))
++	// 10% loss batch.
++	assert.True(t, m.Observe("peer1", 1090, 1100, t0.Add(5*time.Second)))
++	assert.InDelta(t, 0.10, m.Loss("peer1", t0.Add(5*time.Second)), 1e-9)
++
++	// Partial accumulation before peer recreation.
++	assert.False(t, m.Observe("peer1", 1095, 1110, t0.Add(10*time.Second)))
++	m.MarkInactive("peer1", t0.Add(10*time.Second))
++
++	// Peer recreated: counters drop back to (5, 5). Must re-baseline, clear
++	// partial accumulator, and preserve existing loss and cooldown anchor.
++	assert.False(t, m.Observe("peer1", 5, 5, t0.Add(15*time.Second)))
++	assert.InDelta(t, 0.10, m.Loss("peer1", t0.Add(15*time.Second)), 1e-9)
++	assert.InDelta(t, 0.10, m.Loss("peer1", t0.Add(70*time.Second)), 1e-9, "loss stays frozen for 60s from MarkInactive")
++
++	// 60s after cooldown ends (130s after MarkInactive): decayed by half to 5%.
++	assert.InDelta(t, 0.05, m.Loss("peer1", t0.Add(130*time.Second)), 1e-9)
++}
++
++func TestLossMonitorInactiveCooldownDecayAndClear(t *testing.T) {
++	m := newLossMonitor()
++	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
++
++	assert.False(t, m.Observe("peer1", 0, 0, t0))
++	// Establish 8% loss.
++	assert.True(t, m.Observe("peer1", 92, 100, t0.Add(5*time.Second)))
++	assert.InDelta(t, 0.08, m.Loss("peer1", t0.Add(5*time.Second)), 1e-9)
++
++	markAt := t0.Add(10 * time.Second)
++	m.MarkInactive("peer1", markAt)
++
++	// Frozen throughout the 60s hold cooldown.
++	assert.InDelta(t, 0.08, m.Loss("peer1", markAt.Add(30*time.Second)), 1e-9)
++	assert.InDelta(t, 0.08, m.Loss("peer1", markAt.Add(lossHoldCooldown)), 1e-9)
++	assert.False(t, m.Observe("peer1", 92, 100, markAt.Add(lossHoldCooldown)), "no notification while frozen")
++
++	// 60s after cooldown (one half-life): 8% -> 4% (< 5% degraded threshold, notifies).
++	halfLifeAt := markAt.Add(lossHoldCooldown + lossDecayHalfLife)
++	assert.InDelta(t, 0.04, m.Loss("peer1", halfLifeAt), 1e-9)
++	assert.True(t, m.Observe("peer1", 92, 100, halfLifeAt), "decay crossing degraded threshold must notify")
++
++	// Two half-lives after cooldown: 2%.
++	twoHalfLivesAt := markAt.Add(lossHoldCooldown + 2*lossDecayHalfLife)
++	assert.InDelta(t, 0.02, m.Loss("peer1", twoHalfLivesAt), 1e-9)
++
++	// Five half-lives after cooldown: 0.08 * 2^-5 = 0.0025 < 0.005 -> cleared to 0.
++	clearedAt := markAt.Add(lossHoldCooldown + 5*lossDecayHalfLife)
++	assert.Zero(t, m.Loss("peer1", clearedAt))
++	assert.True(t, m.Observe("peer1", 92, 100, clearedAt), "decay from 4% to 0% exceeds lossNotifyDelta and notifies")
++
++	// Resuming clean traffic after full decay must not resurrect stale loss.
++	assert.False(t, m.Observe("peer1", 192, 200, clearedAt.Add(5*time.Second)))
++	assert.Zero(t, m.Loss("peer1", clearedAt.Add(5*time.Second)))
++}
++
++func TestLossMonitorPrune(t *testing.T) {
++	m := newLossMonitor()
++	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
++
++	m.Observe("peer1", 0, 0, t0)
++	m.Observe("peer1", 90, 100, t0.Add(5*time.Second))
++	m.Observe("peer2", 0, 0, t0)
++	m.Observe("peer2", 90, 100, t0.Add(5*time.Second))
++
++	m.Prune(map[string]struct{}{"peer1": {}})
++	assert.InDelta(t, 0.10, m.Loss("peer1", t0.Add(5*time.Second)), 1e-9)
++	assert.Zero(t, m.Loss("peer2", t0.Add(5*time.Second)))
++	_, exists := m.peers["peer2"]
++	assert.False(t, exists)
++}
++
++func TestRouteSelectionBothPeersCleanPreservesRTTBehavior(t *testing.T) {
++	t.Run("small RTT gain within margin keeps current peer", func(t *testing.T) {
++		w := newTestWatcher(t, time.Time{})
++		chosen, _ := w.getBestRouteFromStatuses(map[route.ID]routerPeerStatus{
++			"route1": {status: peer.StatusConnected, latency: 35 * time.Millisecond, packetLoss: 0.019},
++			"route2": {status: peer.StatusConnected, latency: 20 * time.Millisecond, packetLoss: 0},
++		})
++		assert.Equal(t, route.ID("route1"), chosen, "loss below 2% must add zero RTT penalty")
++	})
++
++	t.Run("large RTT gain switches with latency reason", func(t *testing.T) {
++		w := newTestWatcher(t, time.Time{})
++		chosen, _ := w.getBestRouteFromStatuses(map[route.ID]routerPeerStatus{
++			"route1": {status: peer.StatusConnected, latency: 100 * time.Millisecond, packetLoss: 0.015},
++			"route2": {status: peer.StatusConnected, latency: 20 * time.Millisecond, packetLoss: 0.01},
++		})
++		assert.Equal(t, route.ID("route2"), chosen)
++		assert.Equal(t, switchReasonLatency, w.switchReason)
++	})
++}
++
++func TestRouteSelectionDegradedCurrentSwitchesToCleanBackup(t *testing.T) {
++	t.Run("switches to slower measured clean backup", func(t *testing.T) {
++		w := newTestWatcher(t, time.Time{})
++		chosen, _ := w.getBestRouteFromStatuses(map[route.ID]routerPeerStatus{
++			"route1": {status: peer.StatusConnected, latency: 20 * time.Millisecond, packetLoss: 0.08},
++			"route2": {status: peer.StatusConnected, latency: 60 * time.Millisecond, packetLoss: 0},
++		})
++		assert.Equal(t, route.ID("route2"), chosen)
++		assert.Equal(t, switchReasonPacketLoss, w.switchReason)
++		assert.True(t, w.latencySwitch, "degraded loss switch must arm dwell time")
++	})
++
++	t.Run("switches to unmeasured clean backup without waiting for RTT sample", func(t *testing.T) {
++		w := newTestWatcher(t, time.Time{})
++		chosen, _ := w.getBestRouteFromStatuses(map[route.ID]routerPeerStatus{
++			"route1": {status: peer.StatusConnected, latency: 20 * time.Millisecond, packetLoss: 0.08},
++			"route2": {status: peer.StatusConnected, latency: 0, packetLoss: 0},
++		})
++		assert.Equal(t, route.ID("route2"), chosen, "escaping a degraded peer must not wait on unmeasured backup RTT")
++		assert.Equal(t, switchReasonPacketLoss, w.switchReason)
++		assert.True(t, w.latencySwitch)
++	})
++}
++
++func TestRouteSelectionMinorLossPenaltySwitchesOverMargin(t *testing.T) {
++	w := newTestWatcher(t, time.Time{})
++	// 3.5% loss adds (3.5 - 2.0) * 15ms = 22.5ms penalty -> 42.5ms effective RTT vs 18ms (gain 24.5ms >= 20ms).
++	chosen, _ := w.getBestRouteFromStatuses(map[route.ID]routerPeerStatus{
++		"route1": {status: peer.StatusConnected, latency: 20 * time.Millisecond, packetLoss: 0.035},
++		"route2": {status: peer.StatusConnected, latency: 18 * time.Millisecond, packetLoss: 0},
++	})
++	assert.Equal(t, route.ID("route2"), chosen)
++	assert.True(t, w.latencySwitch)
++}
++
++func TestRouteSelectionBothDegradedSmallDiffNoPingPong(t *testing.T) {
++	w := newTestWatcher(t, time.Time{})
++	chosen, _ := w.getBestRouteFromStatuses(map[route.ID]routerPeerStatus{
++		"route1": {status: peer.StatusConnected, latency: 50 * time.Millisecond, packetLoss: 0.10},
++		"route2": {status: peer.StatusConnected, latency: 50 * time.Millisecond, packetLoss: 0.09},
++	})
++	assert.Equal(t, route.ID("route1"), chosen, "similarly degraded peers (< 3% diff) must not ping-pong")
++}
++
++func TestRouteSelectionDegradedSwitchRespectsDwellGuard(t *testing.T) {
++	statuses := map[route.ID]routerPeerStatus{
++		"route1": {status: peer.StatusConnected, latency: 20 * time.Millisecond, packetLoss: 0.08},
++		"route2": {status: peer.StatusConnected, latency: 60 * time.Millisecond, packetLoss: 0},
++	}
++
++	w := newTestWatcher(t, time.Now())
++	chosen, _ := w.getBestRouteFromStatuses(statuses)
++	assert.Equal(t, route.ID("route1"), chosen, "degraded switch must be held within dwell window")
++	assert.Equal(t, holdPacketLossDwell, w.heldKind)
++
++	w.lastSwitch = time.Now().Add(-latencySwitchMinDwell - time.Second)
++	chosen, _ = w.getBestRouteFromStatuses(statuses)
++	assert.Equal(t, route.ID("route2"), chosen, "degraded switch must proceed once dwell elapsed")
++	assert.Equal(t, switchReasonPacketLoss, w.switchReason)
++}
++
++func TestRouteSelectionCooldownPreventsImmediateBounceBack(t *testing.T) {
++	w, handler := newRecalcWatcher(t)
++	w.lossMonitor = newLossMonitor()
++
++	require.NoError(t, w.statusRecorder.AddPeer("peer1", "peer1.netbird.cloud", "100.64.0.1", ""))
++	require.NoError(t, w.statusRecorder.AddPeer("peer2", "peer2.netbird.cloud", "100.64.0.2", ""))
++	require.NoError(t, w.statusRecorder.UpdatePeerState(peer.State{
++		PubKey: "peer1", ConnStatus: peer.StatusConnected,
++	}))
++	require.NoError(t, w.statusRecorder.UpdatePeerState(peer.State{
++		PubKey: "peer2", ConnStatus: peer.StatusConnected,
++	}))
++	require.NoError(t, w.statusRecorder.UpdateLatency("peer1", peer.LatencySample{Latency: 20 * time.Millisecond}))
++	require.NoError(t, w.statusRecorder.UpdateLatency("peer2", peer.LatencySample{Latency: 60 * time.Millisecond}))
++
++	// Initial selection picks lower-RTT peer1.
++	require.NoError(t, w.recalculateRoutes(reasonPeerUpdate, w.getRouterPeerStatuses()))
++	require.Equal(t, []string{"peer1"}, handler.added)
++
++	// peer1 degrades to 8% loss.
++	now := time.Now()
++	w.lossMonitor.Observe("peer1", 0, 0, now)
++	require.True(t, w.lossMonitor.Observe("peer1", 92, 100, now))
++
++	require.NoError(t, w.recalculateRoutes(reasonPeerUpdate, w.getRouterPeerStatuses()))
++	require.Equal(t, []string{"peer1", "peer2"}, handler.added, "watcher must switch away from degraded peer1")
++	require.False(t, w.lossMonitor.peers["peer1"].inactiveSince.IsZero(), "switching away must anchor inactive cooldown on peer1")
++
++	// Even after dwell elapses, peer1's 8% loss stays frozen during the 60s
++	// cooldown so the lower RTT (20ms vs 60ms) cannot bounce traffic back.
++	w.lastSwitch = time.Now().Add(-latencySwitchMinDwell - time.Second)
++	require.NoError(t, w.recalculateRoutes(reasonPeerUpdate, w.getRouterPeerStatuses()))
++	assert.Equal(t, []string{"peer1", "peer2"}, handler.added, "must not bounce back to peer1 during cooldown")
++	assert.Equal(t, route.ID("route2"), w.currentChosen.ID)
++
++	// Once cooldown + decay has elapsed (loss clears below 0.5%), peer1 can
++	// win back the route on its superior 20ms vs 60ms RTT.
++	w.lossMonitor.peers["peer1"].inactiveSince = time.Now().Add(-(lossHoldCooldown + 5*lossDecayHalfLife))
++	require.NoError(t, w.recalculateRoutes(reasonPeerUpdate, w.getRouterPeerStatuses()))
++	assert.Equal(t, []string{"peer1", "peer2", "peer1"}, handler.added, "route should return to peer1 after cooldown decay clears loss")
++}
++
++func TestRouteSelectionSingleDegradedPeerStaysSelected(t *testing.T) {
++	w, handler := newRecalcWatcher(t)
++	w.routes = map[route.ID]*route.Route{
++		"route1": {ID: "route1", Metric: route.MaxMetric, Peer: "peer1"},
++	}
++
++	require.NoError(t, w.recalculateRoutes(reasonPeerUpdate, map[route.ID]routerPeerStatus{
++		"route1": {status: peer.StatusConnected, latency: 20 * time.Millisecond, packetLoss: 0.15},
++	}))
++	assert.Equal(t, []string{"peer1"}, handler.added)
++	assert.Equal(t, 0, handler.removed)
++	require.NotNil(t, w.currentChosen)
++	assert.Equal(t, route.ID("route1"), w.currentChosen.ID)
++
++	// Re-evaluating with continued 15% loss keeps the only route selected (killswitch-safe).
++	require.NoError(t, w.recalculateRoutes(reasonPeerUpdate, map[route.ID]routerPeerStatus{
++		"route1": {status: peer.StatusConnected, latency: 20 * time.Millisecond, packetLoss: 0.15},
++	}))
++	assert.Equal(t, []string{"peer1"}, handler.added)
++	assert.Equal(t, 0, handler.removed)
++	assert.Equal(t, route.ID("route1"), w.currentChosen.ID)
++}
++
++type fakeStatsWGIface struct {
++	iface.WGIface
++	stats     *configurer.Stats
++	err       error
++	userspace bool
++	calls     int
++}
++
++func (f *fakeStatsWGIface) IsUserspaceBind() bool { return f.userspace }
++func (f *fakeStatsWGIface) FullStats() (*configurer.Stats, error) {
++	f.calls++
++	return f.stats, f.err
++}
++
++func TestSamplePacketLoss(t *testing.T) {
++	w, _ := newRecalcWatcher(t)
++	w.lossMonitor = newLossMonitor()
++
++	fakeWG := &fakeStatsWGIface{
++		userspace: true,
++		stats: &configurer.Stats{
++			Peers: []configurer.Peer{
++				{PublicKey: "peer1", RxPacketsReceived: 100, RxPacketsExpected: 100},
++				{PublicKey: "unrelated", RxPacketsReceived: 10, RxPacketsExpected: 100},
++			},
++		},
++	}
++	w.wgInterface = fakeWG
++
++	// Baseline tick does not report a change.
++	assert.False(t, w.samplePacketLoss())
++	assert.Equal(t, 1, fakeWG.calls)
++	_, trackedUnrelated := w.lossMonitor.peers["unrelated"]
++	assert.False(t, trackedUnrelated, "peers not in w.routes must be ignored")
++
++	// Next tick reports 10% loss on peer1.
++	fakeWG.stats.Peers[0].RxPacketsReceived = 190
++	fakeWG.stats.Peers[0].RxPacketsExpected = 200
++	assert.True(t, w.samplePacketLoss())
++	assert.Equal(t, 2, fakeWG.calls)
++	assert.InDelta(t, 0.10, w.lossMonitor.Loss("peer1", time.Now()), 1e-9)
++}
++
++func TestSamplePacketLossSkipsKernelInterface(t *testing.T) {
++	w, _ := newRecalcWatcher(t)
++	w.lossMonitor = newLossMonitor()
++
++	fakeWG := &fakeStatsWGIface{
++		userspace: false,
++		stats: &configurer.Stats{
++			Peers: []configurer.Peer{
++				{PublicKey: "peer1", RxPacketsReceived: 100, RxPacketsExpected: 200},
++			},
++		},
++	}
++	w.wgInterface = fakeWG
++
++	assert.False(t, w.samplePacketLoss())
++	assert.Zero(t, fakeWG.calls, "kernel interfaces must skip FullStats polling")
++}
++
++func TestRouteCandidateBetterThanStrictWeakOrderPermutations(t *testing.T) {
++	a := routeCandidate{id: "A", peer: "peerA", connected: true, metric: route.MaxMetric, latency: 10 * time.Millisecond, packetLoss: 0.06, measured: true}
++	b := routeCandidate{id: "B", peer: "peerB", connected: true, metric: route.MaxMetric, latency: 80 * time.Millisecond, packetLoss: 0.04, measured: true}
++	c := routeCandidate{id: "C", peer: "peerC", connected: true, metric: route.MaxMetric, latency: 200 * time.Millisecond, packetLoss: 0.02, measured: true}
++
++	// Verify strict total order B > C > A directly.
++	assert.True(t, b.betterThan(c))
++	assert.True(t, c.betterThan(a))
++	assert.True(t, b.betterThan(a))
++	assert.False(t, c.betterThan(b))
++	assert.False(t, a.betterThan(c))
++	assert.False(t, a.betterThan(b))
++
++	perms := [][]routeCandidate{
++		{a, b, c},
++		{a, c, b},
++		{b, a, c},
++		{b, c, a},
++		{c, a, b},
++		{c, b, a},
++	}
++	for _, perm := range perms {
++		best := perm[0]
++		for _, cand := range perm[1:] {
++			if cand.betterThan(best) {
++				best = cand
++			}
++		}
++		assert.Equal(t, route.ID("B"), best.id, "winner must be order-independent for permutation %v", []route.ID{perm[0].id, perm[1].id, perm[2].id})
++	}
++}
++
++func TestRouteSelectionBothDegradedLargeDiffSwitchesOnPacketLoss(t *testing.T) {
++	t.Run("equal effective latency switches when loss diff >= 3%", func(t *testing.T) {
++		w := newTestWatcher(t, time.Time{})
++		// route1: 20ms + (10%-2%)*15ms = 140ms effective RTT, 10% loss (degraded)
++		// route2: 95ms + (5%-2%)*15ms = 140ms effective RTT, 5% loss (degraded)
++		chosen, _ := w.getBestRouteFromStatuses(map[route.ID]routerPeerStatus{
++			"route1": {status: peer.StatusConnected, latency: 20 * time.Millisecond, packetLoss: 0.10},
++			"route2": {status: peer.StatusConnected, latency: 95 * time.Millisecond, packetLoss: 0.05},
++		})
++		assert.Equal(t, route.ID("route2"), chosen)
++		assert.Equal(t, switchReasonPacketLoss, w.switchReason)
++		assert.True(t, w.latencySwitch)
++	})
++
++	t.Run("respects dwell guard when both peers are degraded", func(t *testing.T) {
++		w := newTestWatcher(t, time.Now())
++		chosen, _ := w.getBestRouteFromStatuses(map[route.ID]routerPeerStatus{
++			"route1": {status: peer.StatusConnected, latency: 20 * time.Millisecond, packetLoss: 0.10},
++			"route2": {status: peer.StatusConnected, latency: 95 * time.Millisecond, packetLoss: 0.05},
++		})
++		assert.Equal(t, route.ID("route1"), chosen)
++		assert.Equal(t, holdPacketLossDwell, w.heldKind)
++	})
++}
++
++func TestLossMonitorExponentialBackoffAndResetOnCleanSample(t *testing.T) {
++	m := newLossMonitor()
++	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
++
++	var rx, exp uint64
++	m.Observe("peer1", rx, exp, now)
++
++	expectedCooldowns := []time.Duration{
++		60 * time.Second,
++		120 * time.Second,
++		240 * time.Second,
++		480 * time.Second,
++		480 * time.Second, // capped at streak 4
++	}
++
++	for i, wantCooldown := range expectedCooldowns {
++		// Record a 10% loss batch while active.
++		now = now.Add(5 * time.Second)
++		rx += 90
++		exp += 100
++		m.Observe("peer1", rx, exp, now)
++		lossAtMark := m.Loss("peer1", now)
++		require.GreaterOrEqual(t, lossAtMark, lossDegradedThreshold, "iteration %d should be degraded", i)
++
++		// Switching away anchors inactiveSince and advances degradedStreak.
++		markAt := now
++		m.MarkInactive("peer1", markAt)
++
++		// Loss stays frozen for the full backoff cooldown.
++		assert.InDelta(t, lossAtMark, m.Loss("peer1", markAt.Add(wantCooldown)), 1e-9, "iteration %d cooldown %v", i, wantCooldown)
++		// One half-life after cooldown: halved.
++		assert.InDelta(t, lossAtMark/2, m.Loss("peer1", markAt.Add(wantCooldown+lossDecayHalfLife)), 1e-9, "iteration %d decay after %v", i, wantCooldown)
++
++		// Advance past full decay so next iteration starts from cleared loss while keeping degradedStreak.
++		now = markAt.Add(wantCooldown + 6*lossDecayHalfLife)
++		assert.Zero(t, m.Loss("peer1", now))
++	}
++
++	// Deliver a clean sample (< lossCleanThreshold) to reset degradedStreak back to 0.
++	now = now.Add(5 * time.Second)
++	rx += 100
++	exp += 100
++	m.Observe("peer1", rx, exp, now)
++	assert.Zero(t, m.Loss("peer1", now))
++	assert.Zero(t, m.peers["peer1"].degradedStreak)
++
++	// Next degradation (20% raw -> 0.4*0.20 + 0.6*0 = 8% EWMA >= 5%) starts back at the base 60s cooldown.
++	now = now.Add(5 * time.Second)
++	rx += 80
++	exp += 100
++	m.Observe("peer1", rx, exp, now)
++	require.InDelta(t, 0.08, m.Loss("peer1", now), 1e-9)
++	m.MarkInactive("peer1", now)
++	assert.Equal(t, 1, m.peers["peer1"].degradedStreak)
++	assert.InDelta(t, 0.08, m.Loss("peer1", now.Add(lossHoldCooldown)), 1e-9)
++	assert.InDelta(t, 0.04, m.Loss("peer1", now.Add(lossHoldCooldown+lossDecayHalfLife)), 1e-9)
++}
++
++func TestLossMonitorStalePartialWindowExpiresAndInactivityAnchorClears(t *testing.T) {
++	t.Run("stale 1-of-19 partial window expires after 60s", func(t *testing.T) {
++		m := newLossMonitor()
++		t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
++
++		assert.False(t, m.Observe("peer1", 100, 100, t0))
++		// Partial window: 1 received of 19 expected (< minLossPackets).
++		assert.False(t, m.Observe("peer1", 101, 119, t0.Add(5*time.Second)))
++		assert.Zero(t, m.Loss("peer1", t0.Add(5*time.Second)))
++
++		// Over 60s later, fresh clean traffic arrives (20 of 20). The stale
++		// partial window must be discarded so it does not pollute clean traffic.
++		tFresh := t0.Add(5*time.Second + lossPartialWindowExpiry + time.Second)
++		assert.False(t, m.Observe("peer1", 121, 139, tFresh))
++		assert.Zero(t, m.Loss("peer1", tFresh))
++	})
++
++	t.Run("received-only delta after partial window expiry is discarded", func(t *testing.T) {
++		m := newLossMonitor()
++		t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
++
++		assert.False(t, m.Observe("peer1", 100, 100, t0))
++		// Partial window: 1 received of 19 expected (< minLossPackets).
++		assert.False(t, m.Observe("peer1", 101, 119, t0.Add(5*time.Second)))
++		assert.Zero(t, m.Loss("peer1", t0.Add(5*time.Second)))
++
++		// After the partial window expires, 18 late packets arrive with dExp=0.
++		// Those credits must be discarded rather than banked into accumReceived.
++		tExpired := t0.Add(5*time.Second + lossPartialWindowExpiry + time.Second)
++		assert.False(t, m.Observe("peer1", 119, 119, tExpired))
++		assert.Zero(t, m.Loss("peer1", tExpired))
++
++		// Subsequent fresh window of 16/20 (20% loss) must not be masked.
++		tNext := tExpired.Add(5 * time.Second)
++		assert.True(t, m.Observe("peer1", 135, 139, tNext))
++		assert.InDelta(t, 0.20, m.Loss("peer1", tNext), 1e-9)
++	})
++
++	t.Run("new packets on inactive peer clear inactiveSince without double decay", func(t *testing.T) {
++		m := newLossMonitor()
++		t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
++
++		m.Observe("peer1", 0, 0, t0)
++		require.True(t, m.Observe("peer1", 90, 100, t0.Add(5*time.Second)))
++		markAt := t0.Add(10 * time.Second)
++		m.MarkInactive("peer1", markAt)
++
++		// After 60s cooldown + 60s half-life, 10% has decayed to 5%.
++		resumeAt := markAt.Add(lossHoldCooldown + lossDecayHalfLife)
++		assert.InDelta(t, 0.05, m.Loss("peer1", resumeAt), 1e-9)
++
++		// A small burst (< minLossPackets) arrives: inactiveSince clears and
++		// decayed 5% is baked in at resumeAt without double-decaying.
++		m.Observe("peer1", 95, 105, resumeAt)
++		assert.True(t, m.peers["peer1"].inactiveSince.IsZero())
++		assert.InDelta(t, 0.05, m.Loss("peer1", resumeAt), 1e-9)
++	})
++}
++
++func TestRouteCandidateStringIncludesLossWhenNonZero(t *testing.T) {
++	clean := routeCandidate{connected: true, metric: 9999, latency: 20 * time.Millisecond}
++	assert.NotContains(t, clean.String(), "loss:")
++
++	lossy := routeCandidate{connected: true, metric: 9999, latency: 20 * time.Millisecond, packetLoss: 0.08}
++	assert.Contains(t, lossy.String(), "loss: 8.0%")
++}
+-- 
+2.43.0
+
