@@ -1,17 +1,22 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: spikeyspik <24636111+spikeyspik@users.noreply.github.com>
-Date: Mon, 14 Dec 2026 12:40:48 +0300
-Subject: [PATCH] client: factor RX packet loss into HA route selection
+Date: Wed, 30 Dec 2026 15:12:10 +0300
+Subject: [PATCH] client: factor RX packet loss and active traffic into HA
+ route selection
 
 ---
  client/iface/configurer/usp.go                |  15 +-
  client/iface/configurer/wgshow.go             |  16 +-
- client/internal/routemanager/client/client.go | 165 +++++-
+ client/internal/routemanager/client/client.go | 236 +++++++-
  client/internal/routemanager/client/loss.go   | 275 +++++++++
  .../internal/routemanager/client/loss_test.go | 533 ++++++++++++++++++
- 5 files changed, 968 insertions(+), 36 deletions(-)
+ .../internal/routemanager/client/traffic.go   | 128 +++++
+ .../routemanager/client/traffic_test.go       | 280 +++++++++
+ 7 files changed, 1442 insertions(+), 41 deletions(-)
  create mode 100644 client/internal/routemanager/client/loss.go
  create mode 100644 client/internal/routemanager/client/loss_test.go
+ create mode 100644 client/internal/routemanager/client/traffic.go
+ create mode 100644 client/internal/routemanager/client/traffic_test.go
 
 diff --git a/client/iface/configurer/usp.go b/client/iface/configurer/usp.go
 index 34561f77d..5ed920c2d 100644
@@ -68,7 +73,7 @@ index 4a5c31160..2a8cf3cc9 100644
  
  type Stats struct {
 diff --git a/client/internal/routemanager/client/client.go b/client/internal/routemanager/client/client.go
-index 96c2d5dcb..9c5fb33b2 100644
+index 96c2d5dcb..e37394df2 100644
 --- a/client/internal/routemanager/client/client.go
 +++ b/client/internal/routemanager/client/client.go
 @@ -96,6 +96,7 @@ const (
@@ -79,25 +84,27 @@ index 96c2d5dcb..9c5fb33b2 100644
  	switchReasonRouteChanged switchReason = "route assigned to a different routing peer"
  )
  
-@@ -107,6 +108,7 @@ const (
+@@ -107,6 +108,8 @@ const (
  	holdLatencyDwell
  	holdLatencyUnmeasured
  	holdRelayedDelay
 +	holdPacketLossDwell
++	holdTrafficBusy
  )
  
  type routerPeerStatus struct {
-@@ -114,7 +116,8 @@ type routerPeerStatus struct {
+@@ -114,7 +117,9 @@ type routerPeerStatus struct {
  	relayed bool
  	latency time.Duration
  	// noise is the uncertainty of latency, see peer.LatencySample
 -	noise time.Duration
 +	noise      time.Duration
 +	packetLoss float64
++	busy       bool
  }
  
  func (s routerPeerStatus) isDirect() bool {
-@@ -124,13 +127,14 @@ func (s routerPeerStatus) isDirect() bool {
+@@ -124,13 +129,15 @@ func (s routerPeerStatus) isDirect() bool {
  // routeCandidate is a route considered for selection, together with the
  // selection criteria derived from the state of its routing peer.
  type routeCandidate struct {
@@ -116,10 +123,11 @@ index 96c2d5dcb..9c5fb33b2 100644
 +	latency    time.Duration
 +	noise      time.Duration
 +	packetLoss float64
++	busy       bool
  	// measured is false while the peer has no latency sample, as right after a
  	// direct connection comes up: latency then holds unknownLatency
  	measured bool
-@@ -143,14 +147,15 @@ func newRouteCandidate(r *route.Route, status routerPeerStatus) routeCandidate {
+@@ -143,14 +150,16 @@ func newRouteCandidate(r *route.Route, status routerPeerStatus) routeCandidate {
  	}
  
  	return routeCandidate{
@@ -139,11 +147,12 @@ index 96c2d5dcb..9c5fb33b2 100644
 +		latency:    latency,
 +		noise:      status.noise,
 +		packetLoss: status.packetLoss,
++		busy:       status.busy,
 +		measured:   status.latency > 0,
  	}
  }
  
-@@ -194,6 +199,21 @@ func (c routeCandidate) winsOnlyOnRelay(o routeCandidate) bool {
+@@ -194,6 +203,21 @@ func (c routeCandidate) winsOnlyOnRelay(o routeCandidate) bool {
  	return c.connected == o.connected && c.metric == o.metric && o.relayed && !c.relayed
  }
  
@@ -165,7 +174,7 @@ index 96c2d5dcb..9c5fb33b2 100644
  // switchReasonOver names the criterion on which c replaces the current o.
  func (c routeCandidate) switchReasonOver(o routeCandidate) switchReason {
  	switch {
-@@ -203,6 +223,12 @@ func (c routeCandidate) switchReasonOver(o routeCandidate) switchReason {
+@@ -203,6 +227,12 @@ func (c routeCandidate) switchReasonOver(o routeCandidate) switchReason {
  		return switchReasonMetric
  	case c.relayed != o.relayed:
  		return switchReasonDirect
@@ -178,7 +187,7 @@ index 96c2d5dcb..9c5fb33b2 100644
  	default:
  		return switchReasonLatency
  	}
-@@ -212,11 +238,21 @@ func (c routeCandidate) betterThan(o routeCandidate) bool {
+@@ -212,11 +242,21 @@ func (c routeCandidate) betterThan(o routeCandidate) bool {
  	if tier := c.tierCompare(o); tier != 0 {
  		return tier > 0
  	}
@@ -201,27 +210,42 @@ index 96c2d5dcb..9c5fb33b2 100644
  	return fmt.Sprintf("connected: %t, metric: %d, relayed: %t, latency: %v +/- %v", c.connected, c.metric, c.relayed, c.latency, c.noise)
  }
  
-@@ -321,6 +357,7 @@ type Watcher struct {
- 	stopped      bool
- 	handler      RouteHandler
- 	updateSerial uint64
-+	lossMonitor  *lossMonitor
+@@ -316,11 +356,13 @@ type Watcher struct {
+ 	// lifecycleMu orders Start against Stop: Start runs in its own goroutine
+ 	// and may begin after Stop, or never, so Stop only waits for done when the
+ 	// loop has actually started
+-	lifecycleMu  sync.Mutex
+-	started      bool
+-	stopped      bool
+-	handler      RouteHandler
+-	updateSerial uint64
++	lifecycleMu    sync.Mutex
++	started        bool
++	stopped        bool
++	handler        RouteHandler
++	updateSerial   uint64
++	lossMonitor    *lossMonitor
++	trafficMonitor *trafficMonitor
  	// reconcileAllowedIPs re-applies a routing peer's routed allowed IPs when
  	// it connects while keeping the route, see keepChosenRoute. May be nil.
  	reconcileAllowedIPs func(peerKey string) error
-@@ -346,6 +383,7 @@ func NewWatcher(config WatcherConfig) *Watcher {
+@@ -346,6 +388,8 @@ func NewWatcher(config WatcherConfig) *Watcher {
  		handler:             config.Handler,
  		currentChosenStatus: nil,
  		relayedSwitch:       relayedSwitch(),
 +		lossMonitor:         newLossMonitor(),
++		trafficMonitor:      newTrafficMonitor(),
  		reconcileAllowedIPs: config.ReconcileAllowedIPs,
  	}
  	return client
-@@ -353,22 +391,67 @@ func NewWatcher(config WatcherConfig) *Watcher {
+@@ -353,22 +397,102 @@ func NewWatcher(config WatcherConfig) *Watcher {
  
  func (w *Watcher) getRouterPeerStatuses() map[route.ID]routerPeerStatus {
  	routePeerStatuses := make(map[route.ID]routerPeerStatus)
 +	now := time.Now()
++	if len(w.routes) > 1 {
++		w.sampleTraffic(now)
++	}
  	for _, r := range w.routes {
  		peerStatus, err := w.statusRecorder.GetPeer(r.Peer)
  		if err != nil {
@@ -231,6 +255,10 @@ index 96c2d5dcb..9c5fb33b2 100644
 +		var packetLoss float64
 +		if w.lossMonitor != nil {
 +			packetLoss = w.lossMonitor.Loss(r.Peer, now)
++		}
++		var busy bool
++		if w.trafficMonitor != nil {
++			busy = w.trafficMonitor.IsBusy(r.Peer, now)
 +		}
  		routePeerStatuses[r.ID] = routerPeerStatus{
 -			status:  peerStatus.ConnStatus,
@@ -242,11 +270,39 @@ index 96c2d5dcb..9c5fb33b2 100644
 +			latency:    peerStatus.Latency,
 +			noise:      peerStatus.LatencyNoise,
 +			packetLoss: packetLoss,
++			busy:       busy,
  		}
  	}
  	return routePeerStatuses
  }
  
++func (w *Watcher) sampleTraffic(now time.Time) {
++	if w.trafficMonitor == nil || w.wgInterface == nil {
++		return
++	}
++	provider, ok := w.wgInterface.(peerStatsProvider)
++	if !ok {
++		return
++	}
++
++	stats, err := provider.GetStats()
++	if err != nil {
++		log.Debugf("failed to fetch WireGuard stats for traffic sampling on [%v]: %v", w.handler, err)
++		return
++	}
++	if len(stats) == 0 {
++		return
++	}
++
++	for _, r := range w.routes {
++		p, ok := stats[r.Peer]
++		if !ok {
++			continue
++		}
++		w.trafficMonitor.Observe(r.Peer, p.TxBytes, p.RxBytes, now)
++	}
++}
++
 +func (w *Watcher) samplePacketLoss() bool {
 +	if w.lossMonitor == nil || w.wgInterface == nil {
 +		return false
@@ -289,7 +345,7 @@ index 96c2d5dcb..9c5fb33b2 100644
  // getBestRouteFromStatuses determines the most optimal route from the available routes
  // within a Watcher, taking into account peer connection status, route metrics, and
  // preference for non-relayed and direct connections.
-@@ -522,6 +605,23 @@ func (w *Watcher) shouldSwitchRoute(current, candidate routeCandidate) bool {
+@@ -522,6 +646,23 @@ func (w *Watcher) shouldSwitchRoute(current, candidate routeCandidate) bool {
  		return true
  	}
  
@@ -313,7 +369,7 @@ index 96c2d5dcb..9c5fb33b2 100644
  	// Without a sample on both sides there is no gain to weigh. A direct
  	// connection reports no latency until its first sample, so comparing it as
  	// unknownLatency would move the route away from a peer that just recovered.
-@@ -536,12 +636,13 @@ func (w *Watcher) shouldSwitchRoute(current, candidate routeCandidate) bool {
+@@ -536,12 +677,22 @@ func (w *Watcher) shouldSwitchRoute(current, candidate routeCandidate) bool {
  		return false
  	}
  
@@ -326,34 +382,51 @@ index 96c2d5dcb..9c5fb33b2 100644
  				"keeping routing peer %s for [%v] over %s: latency gain %v on %v is below the %v switch margin (%s)",
 -				current.peer, w.handler, candidate.peer, gain, current.latency, margin, candidate)
 +				current.peer, w.handler, candidate.peer, gain, currentEff, margin, candidate)
++		}
++		return false
++	}
++
++	if current.busy {
++		if level := w.holdLevel(candidate, holdTrafficBusy); log.IsLevelEnabled(level) {
++			log.StandardLogger().Logf(level,
++				"keeping busy routing peer %s for [%v] over %s: active traffic on current peer (%s)",
++				current.peer, w.handler, candidate.peer, candidate)
  		}
  		return false
  	}
-@@ -903,6 +1004,9 @@ func (w *Watcher) recalculateRoutes(rsn reason, routerPeerStatuses map[route.ID]
+@@ -903,6 +1054,12 @@ func (w *Watcher) recalculateRoutes(rsn reason, routerPeerStatuses map[route.ID]
  		w.lastSwitch = time.Now()
  	}
  	if previous != nil {
 +		if w.lossMonitor != nil && previous.Peer != newChosenRoute.Peer {
 +			w.lossMonitor.MarkInactive(previous.Peer, time.Now())
 +		}
++		if w.trafficMonitor != nil && previous.Peer != newChosenRoute.Peer {
++			w.trafficMonitor.ResetBusy(previous.Peer)
++		}
  		w.routingPeerSwitchEvent(previous, newChosenRoute)
  	}
  
-@@ -1071,6 +1175,13 @@ func (w *Watcher) classifyUpdate(update RoutesUpdate) bool {
+@@ -1071,6 +1228,18 @@ func (w *Watcher) classifyUpdate(update RoutesUpdate) bool {
  	}
  
  	w.routes = updateMap
-+	if w.lossMonitor != nil {
++	if w.lossMonitor != nil || w.trafficMonitor != nil {
 +		activePeers := make(map[string]struct{}, len(w.routes))
 +		for _, r := range w.routes {
 +			activePeers[r.Peer] = struct{}{}
 +		}
-+		w.lossMonitor.Prune(activePeers)
++		if w.lossMonitor != nil {
++			w.lossMonitor.Prune(activePeers)
++		}
++		if w.trafficMonitor != nil {
++			w.trafficMonitor.Prune(activePeers)
++		}
 +	}
  	return isUpdateMapDifferent
  }
  
-@@ -1089,6 +1200,8 @@ func (w *Watcher) Start() {
+@@ -1089,6 +1258,8 @@ func (w *Watcher) Start() {
  
  	reeval := time.NewTicker(routeReevalInterval)
  	defer reeval.Stop()
@@ -362,14 +435,17 @@ index 96c2d5dcb..9c5fb33b2 100644
  	defer func() {
  		if w.relayedHold != nil {
  			w.relayedHold.Stop()
-@@ -1099,6 +1212,12 @@ func (w *Watcher) Start() {
+@@ -1099,6 +1270,15 @@ func (w *Watcher) Start() {
  		select {
  		case <-w.ctx.Done():
  			return
 +		case <-lossTicker.C:
-+			if len(w.routes) > 1 && w.wgInterface != nil && w.samplePacketLoss() {
-+				if err := w.recalculateRoutes(reasonPeerUpdate, w.getRouterPeerStatuses()); err != nil {
-+					log.Errorf("Failed to recalculate routes after packet loss update for network [%v]: %v", w.handler, err)
++			if len(w.routes) > 1 && w.wgInterface != nil {
++				w.sampleTraffic(time.Now())
++				if w.samplePacketLoss() {
++					if err := w.recalculateRoutes(reasonPeerUpdate, w.getRouterPeerStatuses()); err != nil {
++						log.Errorf("Failed to recalculate routes after packet loss update for network [%v]: %v", w.handler, err)
++					}
 +				}
 +			}
  		case <-reeval.C:
@@ -1195,6 +1271,423 @@ index 000000000..d39cca54b
 +	lossy := routeCandidate{connected: true, metric: 9999, latency: 20 * time.Millisecond, packetLoss: 0.08}
 +	assert.Contains(t, lossy.String(), "loss: 8.0%")
 +}
--- 
-2.43.0
-
+diff --git a/client/internal/routemanager/client/traffic.go b/client/internal/routemanager/client/traffic.go
+new file mode 100644
+index 000000000..3bf0cc4ca
+--- /dev/null
++++ b/client/internal/routemanager/client/traffic.go
+@@ -0,0 +1,128 @@
++package client
++
++import (
++	"time"
++
++	"github.com/netbirdio/netbird/client/iface/configurer"
++)
++
++const (
++	// busyTrafficRateBytesPerSec is the combined TX+RX throughput threshold
++	// (1 Mbps = 125,000 B/s) above which a routing peer is treated as actively
++	// transferring data. Latency-only HA switches are held while busy so
++	// upload/download bufferbloat does not interrupt active TCP connections.
++	busyTrafficRateBytesPerSec = 125_000
++
++	// busyTrafficCooldown keeps latency-driven switches suppressed after the
++	// last busy sample so brief pauses between bursts do not interrupt flows.
++	busyTrafficCooldown = 30 * time.Second
++
++	// minTrafficSampleInterval is the minimum elapsed time between consecutive
++	// byte-counter samples for a peer. Staying above configurer.statsCacheTTL
++	// (1s) avoids computing rates against cached snapshots or sub-second spikes.
++	minTrafficSampleInterval = 2 * time.Second
++)
++
++type peerStatsProvider interface {
++	GetStats() (map[string]configurer.WGStats, error)
++}
++
++type peerTrafficState struct {
++	initialized bool
++	prevTx      int64
++	prevRx      int64
++	prevTime    time.Time
++	lastBusy    time.Time
++}
++
++// trafficMonitor tracks per-peer WireGuard throughput from cumulative TX/RX
++// byte counters to detect peers actively carrying bulk traffic.
++type trafficMonitor struct {
++	peers map[string]*peerTrafficState
++}
++
++func newTrafficMonitor() *trafficMonitor {
++	return &trafficMonitor{
++		peers: make(map[string]*peerTrafficState),
++	}
++}
++
++// Observe ingests cumulative TX/RX byte counters for peerKey at time now and
++// updates the peer's busy timestamp whenever combined throughput meets or
++// exceeds busyTrafficRateBytesPerSec.
++func (m *trafficMonitor) Observe(peerKey string, txBytes, rxBytes int64, now time.Time) {
++	if txBytes < 0 || rxBytes < 0 {
++		return
++	}
++
++	s, ok := m.peers[peerKey]
++	if !ok {
++		s = &peerTrafficState{}
++		m.peers[peerKey] = s
++	}
++
++	if !s.initialized {
++		s.prevTx = txBytes
++		s.prevRx = rxBytes
++		s.prevTime = now
++		s.initialized = true
++		return
++	}
++
++	if txBytes < s.prevTx || rxBytes < s.prevRx {
++		// Peer recreated or counters reset: re-baseline while preserving any
++		// active busy cooldown timestamp.
++		s.prevTx = txBytes
++		s.prevRx = rxBytes
++		s.prevTime = now
++		return
++	}
++
++	dt := now.Sub(s.prevTime)
++	if dt < 0 {
++		s.prevTx = txBytes
++		s.prevRx = rxBytes
++		s.prevTime = now
++		return
++	}
++	if dt < minTrafficSampleInterval {
++		return
++	}
++
++	deltaBytes := (txBytes - s.prevTx) + (rxBytes - s.prevRx)
++	s.prevTx = txBytes
++	s.prevRx = rxBytes
++	s.prevTime = now
++
++	if float64(deltaBytes)/dt.Seconds() >= busyTrafficRateBytesPerSec {
++		s.lastBusy = now
++	}
++}
++
++// IsBusy reports whether peerKey carried traffic above the busy threshold
++// within busyTrafficCooldown of now.
++func (m *trafficMonitor) IsBusy(peerKey string, now time.Time) bool {
++	s, ok := m.peers[peerKey]
++	if !ok || s.lastBusy.IsZero() {
++		return false
++	}
++	elapsed := now.Sub(s.lastBusy)
++	return elapsed >= 0 && elapsed < busyTrafficCooldown
++}
++
++// ResetBusy clears the busy cooldown timestamp for peerKey while keeping its
++// byte-counter baseline intact. Called when traffic moves away from a peer.
++func (m *trafficMonitor) ResetBusy(peerKey string) {
++	if s, ok := m.peers[peerKey]; ok {
++		s.lastBusy = time.Time{}
++	}
++}
++
++// Prune removes tracked peers that are no longer present in activePeers.
++func (m *trafficMonitor) Prune(activePeers map[string]struct{}) {
++	for peerKey := range m.peers {
++		if _, ok := activePeers[peerKey]; !ok {
++			delete(m.peers, peerKey)
++		}
++	}
++}
+diff --git a/client/internal/routemanager/client/traffic_test.go b/client/internal/routemanager/client/traffic_test.go
+new file mode 100644
+index 000000000..a8a24b756
+--- /dev/null
++++ b/client/internal/routemanager/client/traffic_test.go
+@@ -0,0 +1,280 @@
++package client
++
++import (
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"github.com/netbirdio/netbird/client/iface/configurer"
++	"github.com/netbirdio/netbird/client/internal/peer"
++	"github.com/netbirdio/netbird/client/internal/routemanager/iface"
++	"github.com/netbirdio/netbird/route"
++)
++
++func TestTrafficMonitorThresholdsAndCooldown(t *testing.T) {
++	t0 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
++
++	tests := []struct {
++		name     string
++		dTx      int64
++		dRx      int64
++		dt       time.Duration
++		wantBusy bool
++	}{
++		{
++			name:     "upload above 1 Mbps marks busy",
++			dTx:      busyTrafficRateBytesPerSec * 5,
++			dRx:      0,
++			dt:       5 * time.Second,
++			wantBusy: true,
++		},
++		{
++			name:     "download above 1 Mbps marks busy",
++			dTx:      0,
++			dRx:      busyTrafficRateBytesPerSec * 5,
++			dt:       5 * time.Second,
++			wantBusy: true,
++		},
++		{
++			name:     "combined TX+RX above 1 Mbps marks busy",
++			dTx:      75_000 * 5,
++			dRx:      75_000 * 5,
++			dt:       5 * time.Second,
++			wantBusy: true,
++		},
++		{
++			name:     "below 1 Mbps stays idle",
++			dTx:      50_000 * 5,
++			dRx:      50_000 * 5,
++			dt:       5 * time.Second,
++			wantBusy: false,
++		},
++		{
++			name:     "sample faster than minTrafficSampleInterval is ignored",
++			dTx:      busyTrafficRateBytesPerSec * 5,
++			dRx:      0,
++			dt:       time.Second,
++			wantBusy: false,
++		},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			m := newTrafficMonitor()
++			// Baseline with large pre-existing counters must not mark busy.
++			m.Observe("peer1", 10_000_000, 20_000_000, t0)
++			assert.False(t, m.IsBusy("peer1", t0))
++
++			t1 := t0.Add(tc.dt)
++			m.Observe("peer1", 10_000_000+tc.dTx, 20_000_000+tc.dRx, t1)
++			assert.Equal(t, tc.wantBusy, m.IsBusy("peer1", t1))
++
++			if tc.wantBusy {
++				// Stays busy throughout cooldown, clears at busyTrafficCooldown.
++				assert.True(t, m.IsBusy("peer1", t1.Add(busyTrafficCooldown-time.Second)))
++				assert.False(t, m.IsBusy("peer1", t1.Add(busyTrafficCooldown)))
++			}
++		})
++	}
++}
++
++func TestTrafficMonitorCounterResetPreservesCooldown(t *testing.T) {
++	m := newTrafficMonitor()
++	t0 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
++
++	m.Observe("peer1", 1_000_000, 1_000_000, t0)
++	t1 := t0.Add(5 * time.Second)
++	m.Observe("peer1", 2_000_000, 1_000_000, t1)
++	require.True(t, m.IsBusy("peer1", t1))
++
++	// Peer recreated: counters drop back to small values. Cooldown stays active.
++	t2 := t1.Add(5 * time.Second)
++	m.Observe("peer1", 100, 100, t2)
++	assert.True(t, m.IsBusy("peer1", t2))
++
++	// After cooldown elapses with idle traffic, busy clears cleanly.
++	t3 := t1.Add(busyTrafficCooldown)
++	m.Observe("peer1", 200, 200, t3)
++	assert.False(t, m.IsBusy("peer1", t3))
++}
++
++func TestTrafficMonitorResetBusyAndPrune(t *testing.T) {
++	m := newTrafficMonitor()
++	t0 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
++
++	m.Observe("peer1", 0, 0, t0)
++	m.Observe("peer2", 0, 0, t0)
++
++	t1 := t0.Add(5 * time.Second)
++	m.Observe("peer1", 1_000_000, 0, t1)
++	m.Observe("peer2", 1_000_000, 0, t1)
++	require.True(t, m.IsBusy("peer1", t1))
++	require.True(t, m.IsBusy("peer2", t1))
++
++	m.ResetBusy("peer1")
++	assert.False(t, m.IsBusy("peer1", t1))
++	assert.True(t, m.IsBusy("peer2", t1))
++
++	// Baseline was kept by ResetBusy, so next busy interval immediately marks busy again.
++	t2 := t1.Add(5 * time.Second)
++	m.Observe("peer1", 2_000_000, 0, t2)
++	assert.True(t, m.IsBusy("peer1", t2))
++
++	m.Prune(map[string]struct{}{"peer1": {}})
++	assert.True(t, m.IsBusy("peer1", t2))
++	_, exists := m.peers["peer2"]
++	assert.False(t, exists)
++}
++
++func TestRouteSelectionBusyCurrentHoldsLatencySwitch(t *testing.T) {
++	t.Run("holds lower latency switch while current peer is busy", func(t *testing.T) {
++		w := newTestWatcher(t, time.Time{})
++		chosen, _ := w.getBestRouteFromStatuses(map[route.ID]routerPeerStatus{
++			"route1": {status: peer.StatusConnected, latency: 150 * time.Millisecond, busy: true},
++			"route2": {status: peer.StatusConnected, latency: 20 * time.Millisecond, busy: false},
++		})
++		assert.Equal(t, route.ID("route1"), chosen)
++		assert.Equal(t, holdTrafficBusy, w.heldKind)
++	})
++
++	t.Run("holds minor packet loss effective latency switch while busy", func(t *testing.T) {
++		w := newTestWatcher(t, time.Time{})
++		// 3.5% loss adds +22.5ms penalty (below 5% degraded threshold).
++		chosen, _ := w.getBestRouteFromStatuses(map[route.ID]routerPeerStatus{
++			"route1": {status: peer.StatusConnected, latency: 20 * time.Millisecond, packetLoss: 0.035, busy: true},
++			"route2": {status: peer.StatusConnected, latency: 18 * time.Millisecond, packetLoss: 0},
++		})
++		assert.Equal(t, route.ID("route1"), chosen)
++		assert.Equal(t, holdTrafficBusy, w.heldKind)
++	})
++
++	t.Run("allows degraded packet loss failover even while busy", func(t *testing.T) {
++		w := newTestWatcher(t, time.Time{})
++		chosen, _ := w.getBestRouteFromStatuses(map[route.ID]routerPeerStatus{
++			"route1": {status: peer.StatusConnected, latency: 20 * time.Millisecond, packetLoss: 0.08, busy: true},
++			"route2": {status: peer.StatusConnected, latency: 60 * time.Millisecond, packetLoss: 0},
++		})
++		assert.Equal(t, route.ID("route2"), chosen)
++		assert.Equal(t, switchReasonPacketLoss, w.switchReason)
++	})
++
++	t.Run("allows categorical failover when busy peer disconnects", func(t *testing.T) {
++		w := newTestWatcher(t, time.Time{})
++		chosen, _ := w.getBestRouteFromStatuses(map[route.ID]routerPeerStatus{
++			"route1": {status: peer.StatusIdle, latency: 20 * time.Millisecond, busy: true},
++			"route2": {status: peer.StatusConnected, latency: 60 * time.Millisecond},
++		})
++		assert.Equal(t, route.ID("route2"), chosen)
++		assert.Equal(t, switchReasonConnected, w.switchReason)
++	})
++
++	t.Run("allows lower latency switch once peer is no longer busy", func(t *testing.T) {
++		w := newTestWatcher(t, time.Time{})
++		chosen, _ := w.getBestRouteFromStatuses(map[route.ID]routerPeerStatus{
++			"route1": {status: peer.StatusConnected, latency: 150 * time.Millisecond, busy: false},
++			"route2": {status: peer.StatusConnected, latency: 20 * time.Millisecond, busy: false},
++		})
++		assert.Equal(t, route.ID("route2"), chosen)
++		assert.Equal(t, switchReasonLatency, w.switchReason)
++	})
++}
++
++type fakeTrafficWGIface struct {
++	iface.WGIface
++	stats     map[string]configurer.WGStats
++	err       error
++	userspace bool
++	calls     int
++}
++
++func (f *fakeTrafficWGIface) IsUserspaceBind() bool { return f.userspace }
++func (f *fakeTrafficWGIface) GetStats() (map[string]configurer.WGStats, error) {
++	f.calls++
++	return f.stats, f.err
++}
++
++func TestSampleTrafficWorksOnKernelAndBlocksLatencySwitch(t *testing.T) {
++	w, handler := newRecalcWatcher(t)
++	w.trafficMonitor = newTrafficMonitor()
++
++	require.NoError(t, w.statusRecorder.AddPeer("peer1", "peer1.netbird.cloud", "100.64.0.1", ""))
++	require.NoError(t, w.statusRecorder.AddPeer("peer2", "peer2.netbird.cloud", "100.64.0.2", ""))
++	require.NoError(t, w.statusRecorder.UpdatePeerState(peer.State{
++		PubKey: "peer1", ConnStatus: peer.StatusConnected,
++	}))
++	require.NoError(t, w.statusRecorder.UpdatePeerState(peer.State{
++		PubKey: "peer2", ConnStatus: peer.StatusConnected,
++	}))
++	require.NoError(t, w.statusRecorder.UpdateLatency("peer1", peer.LatencySample{Latency: 20 * time.Millisecond}))
++	require.NoError(t, w.statusRecorder.UpdateLatency("peer2", peer.LatencySample{Latency: 40 * time.Millisecond}))
++
++	// Kernel interface (userspace=false) must still sample TX/RX via GetStats.
++	fakeWG := &fakeTrafficWGIface{
++		userspace: false,
++		stats: map[string]configurer.WGStats{
++			"peer1":     {TxBytes: 1_000_000, RxBytes: 500_000},
++			"unrelated": {TxBytes: 9_000_000, RxBytes: 9_000_000},
++		},
++	}
++	w.wgInterface = fakeWG
++
++	// Initial selection picks lower-RTT peer1.
++	require.NoError(t, w.recalculateRoutes(reasonPeerUpdate, w.getRouterPeerStatuses()))
++	require.Equal(t, []string{"peer1"}, handler.added)
++	_, trackedUnrelated := w.trafficMonitor.peers["unrelated"]
++	assert.False(t, trackedUnrelated, "peers not in w.routes must be ignored")
++
++	// Simulate heavy upload (> 1 Mbps) on peer1.
++	t0 := time.Now().Add(-10 * time.Second)
++	w.trafficMonitor.peers["peer1"].prevTime = t0
++	fakeWG.stats["peer1"] = configurer.WGStats{TxBytes: 1_000_000 + 2_000_000, RxBytes: 500_000}
++
++	// Upload bufferbloat spikes peer1 RTT far above peer2.
++	require.NoError(t, w.statusRecorder.UpdateLatency("peer1", peer.LatencySample{Latency: 180 * time.Millisecond}))
++	require.NoError(t, w.recalculateRoutes(reasonPeerUpdate, w.getRouterPeerStatuses()))
++	assert.Equal(t, []string{"peer1"}, handler.added, "busy peer must not switch on lower latency")
++	assert.Equal(t, route.ID("route1"), w.currentChosen.ID)
++	assert.Equal(t, holdTrafficBusy, w.heldKind)
++
++	// Once cooldown elapses after upload stops, lower-latency peer2 can take over.
++	w.trafficMonitor.peers["peer1"].lastBusy = time.Now().Add(-busyTrafficCooldown - time.Second)
++	require.NoError(t, w.recalculateRoutes(reasonPeerUpdate, w.getRouterPeerStatuses()))
++	assert.Equal(t, []string{"peer1", "peer2"}, handler.added)
++	assert.Equal(t, route.ID("route2"), w.currentChosen.ID)
++}
++
++func TestRecalculateRoutesResetsBusyOnPeerSwitch(t *testing.T) {
++	w, handler := newRecalcWatcher(t)
++	w.lossMonitor = newLossMonitor()
++	w.trafficMonitor = newTrafficMonitor()
++
++	require.NoError(t, w.statusRecorder.AddPeer("peer1", "peer1.netbird.cloud", "100.64.0.1", ""))
++	require.NoError(t, w.statusRecorder.AddPeer("peer2", "peer2.netbird.cloud", "100.64.0.2", ""))
++	require.NoError(t, w.statusRecorder.UpdatePeerState(peer.State{
++		PubKey: "peer1", ConnStatus: peer.StatusConnected,
++	}))
++	require.NoError(t, w.statusRecorder.UpdatePeerState(peer.State{
++		PubKey: "peer2", ConnStatus: peer.StatusConnected,
++	}))
++	require.NoError(t, w.statusRecorder.UpdateLatency("peer1", peer.LatencySample{Latency: 20 * time.Millisecond}))
++	require.NoError(t, w.statusRecorder.UpdateLatency("peer2", peer.LatencySample{Latency: 60 * time.Millisecond}))
++
++	require.NoError(t, w.recalculateRoutes(reasonPeerUpdate, w.getRouterPeerStatuses()))
++	require.Equal(t, []string{"peer1"}, handler.added)
++
++	// Mark peer1 both busy and severely degraded (>= 5% loss).
++	now := time.Now()
++	w.trafficMonitor.Observe("peer1", 0, 0, now.Add(-5*time.Second))
++	w.trafficMonitor.Observe("peer1", 1_000_000, 0, now)
++	require.True(t, w.trafficMonitor.IsBusy("peer1", now))
++
++	w.lossMonitor.Observe("peer1", 0, 0, now)
++	require.True(t, w.lossMonitor.Observe("peer1", 90, 100, now))
++
++	// Severe packet loss still fails over to peer2 and clears peer1's busy state.
++	require.NoError(t, w.recalculateRoutes(reasonPeerUpdate, w.getRouterPeerStatuses()))
++	assert.Equal(t, []string{"peer1", "peer2"}, handler.added)
++	assert.False(t, w.trafficMonitor.IsBusy("peer1", time.Now()))
++}
